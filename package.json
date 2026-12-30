@@ -1,6 +1,6 @@
 {
   "name": "dsh-wugu-board",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "private": true,
   "description": "wugu-board：DSH 会话间共享看板插件（主题-多级子条目树；右侧栏 UI + 手工引用 + 关键词懒注入；双 SQLite 存储：项目库 + 全局库）",
   "type": "module",
@@ -25,7 +25,7 @@
   ],
   "scripts": {
     "build": "node build.mjs",
-    "test": "node build.mjs && node tests/run.mjs && node tests/inject.mjs && node tests/tools.mjs && node tests/tools-register.mjs && node tests/tree.mjs"
+    "test": "node build.mjs && node tests/run.mjs && node tests/inject.mjs && node tests/tools.mjs && node tests/tools-register.mjs && node tests/tree.mjs && node tests/trigger.mjs"
   },
   "dsh": {
     "bundle": {
