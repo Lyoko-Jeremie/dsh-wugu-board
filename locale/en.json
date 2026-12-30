@@ -2,6 +2,6 @@
   "meta": {
     "title": "Wugu Board",
     "description": "Cross-session, cross-workspace shared information board: track ongoing work, todos, issues and decisions with pinning, manual quoting and token-light lazy injection.",
-    "detail": "wugu-board is a shared information board between sessions. It records work in progress, upcoming work, discovered issues, and settled decisions. Sessions in the same workspace share one primary board; you can manually create shared boards and assign workspaces to them, or connect several workspaces' boards into one. The UI opens in the right sidebar, with a button to the left of More at the top right."
+    "detail": "docs/DETAIL.md"
   }
 }
