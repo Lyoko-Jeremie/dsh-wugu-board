@@ -59,7 +59,7 @@ const styles: Record<string, React.CSSProperties> = {
   section: { marginBottom: 14 },
   // 暂时禁用区：紧凑的一行开关与一行状态
   disableBar: { display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0, padding: '0 12px 6px', flexWrap: 'wrap' },
-  disabledBadge: { display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0, margin: '0 12px 6px', padding: '6px 10px', borderRadius: 10, border: `1px solid ${colors.danger}`, color: colors.danger, fontSize: 12 },
+  disabledBadge: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6, flexShrink: 0, margin: '0 12px 6px', padding: '4px 10px', borderRadius: 10, border: `1px solid ${colors.danger}`, color: colors.danger, fontSize: 12, lineHeight: 1.4 },
 }
 
 const CATEGORY_LABEL: Record<string, string> = { work: '工作', issue: '问题', decision: '决议' }
