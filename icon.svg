@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Wugu Board">
+  <defs>
+    <linearGradient id="wb-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1b3a5c"/>
+      <stop offset="1" stop-color="#0e2238"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="6" width="56" height="52" rx="10" fill="url(#wb-bg)"/>
+  <rect x="11" y="14" width="15" height="32" rx="3" fill="#ffffff" opacity="0.92"/>
+  <rect x="30" y="14" width="23" height="9" rx="3" fill="#ffffff" opacity="0.92"/>
+  <rect x="30" y="27" width="11" height="19" rx="3" fill="#ffd166"/>
+  <rect x="45" y="27" width="8" height="19" rx="3" fill="#ffffff" opacity="0.6"/>
+  <circle cx="46" cy="12" r="3" fill="#ff6b6b"/>
+</svg>

@@ -1,0 +1,7 @@
+# wugu-board bundle patch: inserts this plugin into a profile's layer stack.
+# 配置项见 docs/设计方案.md 6.5；下面只给最少的显式配置，其余取默认值。
+- insert:
+    - id: dsh-wugu-board
+      name: 'dsh-wugu-board'
+      config:
+        projectDirName: .dsh-wugu-board
