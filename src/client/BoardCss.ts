@@ -212,7 +212,7 @@ export const BOARD_CSS = `
 .wugu-input:focus-visible, .wugu-textarea:focus-visible { border-color: var(--wugu-accent); }
 .wugu-textarea { padding: 7px 9px; min-height: 120px; font-family: inherit; resize: vertical; line-height: 1.5; }
 .wugu-form-title { font-weight: 600; font-size: 13.5px; }
-.wugu-form-foot { display: flex; justify-content: flex-end; gap: 6px; }
+.wugu-form-foot { display: flex; justify-content: flex-start; gap: 6px; }
 
 /* ── 管理视图 ── */
 .wugu-migration-line { font-size: 12px; color: var(--dsw-alias-label-tertiary); padding: 2px 0; }
