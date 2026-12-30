@@ -1,81 +1,27 @@
 /**
- * 右侧栏看板面板（session-scoped，v0.5 主题-多级子条目模型）：
- *  - 板切换 + 管理入口；暂时禁用开关（工作区 / 对话，短文字 + 红底）
+ * 右侧栏看板面板（session-scoped，v0.5.1 视觉改版 + 子条目数量徽标）：
+ *  - 板切换 + 管理入口；暂时禁用开关（工作区 / 对话，短文字；禁用态红底白字）
  *  - 置顶区（固定、紧凑、一键引用）
  *  - 树视图：主题根 → 逐级子条目（信息 / 任务；任务状态 todo/doing/done，手动点击切换，不级联）
+ *  - 每个条目行显示：类型徽章、标题、子条目数量徽标（「N 子条目」）、任务状态胶囊、子树进度点（琥珀黄/绿）
  *  - 子树进度色彩标志：琥珀黄=子树还有未完成任务；绿=有任务且全部完成；无任务=不显示
- *  - 树内联「＋子条目」新增（挂在当前节点下，新条目放同级末尾）、移动（同板改父）、归档/恢复、物理删除二次确认
+ *  - 树内联「＋ 子条目」新增（挂在当前节点下，新条目放同级末尾）、移动（同板改父）、归档/恢复、物理删除二次确认
  *  - 手动编辑（标题/正文/标签/类型/状态；全文表单带 version；追加正文 append 不覆盖他人修改）
  *  - 变更历史抽屉：按节点分页加载（history_log，含人工与 AI 操作）
  *  - 引用按钮：插入当前会话输入框草稿（不可用时复制到剪贴板）
+ *
+ * 视觉：所有样式集中在 BoardCss.ts（启动时由 client.ts 注入 <style data-wugu-board-css>），
+ *       仅少量动态值（缩进、颜色、透明度）走内联。类名全部 .wugu-* 前缀。
  */
 import * as React from 'react'
 import { zh as T } from '../i18n.js'
-import type { Board, HistoryPage, HistoryRow, Item, ItemKind, PanelDeps, PathNode, ProgressDot } from './types.js'
+import type { Board, HistoryPage, HistoryRow, Item, ItemKind, PanelDeps, ProgressDot } from './types.js'
 
 const { useState, useEffect, useRef, useMemo, useCallback } = React
 const h = React.createElement
 
 const STATUS_LABEL: Record<string, string> = { todo: '待办', doing: '进行中', done: '已完成' }
-const STATUS_COLOR: Record<string, string> = { todo: '#9ca3af', doing: '#3b82f6', done: '#16a34a' }
-
-const colors = {
-  label: 'var(--dsw-alias-label-primary)',
-  secondary: 'var(--dsw-alias-label-secondary)',
-  tertiary: 'var(--dsw-alias-label-tertiary)',
-  border: 'var(--dsw-alias-border-l3, var(--dsw-alias-border-l2, #0003))',
-  bgSoft: 'var(--dsw-alias-interactive-bg-hover, #8881)',
-  accent: 'var(--dsw-alias-state-business-primary, #3b82f6)',
-  danger: 'var(--dsw-alias-state-error-primary, #ef4444)',
-  radius: 'var(--dsw-radius-md, 8px)',
-  amber: '#d97706',
-  green: '#16a34a',
-}
-
-const styles: Record<string, React.CSSProperties> = {
-  root: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, color: colors.label, fontSize: 13, lineHeight: 1.5 },
-  topbar: { display: 'flex', alignItems: 'center', gap: 6, padding: '10px 12px 6px', flexShrink: 0 },
-  select: { flex: 1, minWidth: 0, height: 30, padding: '0 8px', borderRadius: 8, border: `1px solid ${colors.border}`, background: 'transparent', color: colors.label, fontSize: 13 },
-  btn: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', height: 28, padding: '0 10px', borderRadius: 8, border: `1px solid ${colors.border}`, background: 'transparent', color: colors.label, cursor: 'pointer', fontSize: 12.5, whiteSpace: 'nowrap' },
-  btnPrimary: { background: colors.accent, borderColor: colors.accent, color: '#fff' },
-  btnDanger: { color: colors.danger, borderColor: colors.danger },
-  btnSmall: { height: 24, padding: '0 8px', fontSize: 12 },
-  input: { width: '100%', boxSizing: 'border-box', height: 30, padding: '0 8px', borderRadius: 8, border: `1px solid ${colors.border}`, background: 'transparent', color: colors.label, fontSize: 13 },
-  textarea: { width: '100%', boxSizing: 'border-box', minHeight: 120, padding: '6px 8px', borderRadius: 8, border: `1px solid ${colors.border}`, background: 'transparent', color: colors.label, fontSize: 13, fontFamily: 'inherit', resize: 'vertical' },
-  scroll: { flex: 1, minHeight: 0, overflowY: 'auto', padding: '0 12px 16px' },
-  pinnedWrap: { flexShrink: 0, margin: '0 12px', padding: '8px 10px', borderRadius: 10, border: `1px solid ${colors.border}`, background: colors.bgSoft, maxHeight: '30vh', overflowY: 'auto' },
-  groupTitle: { display: 'flex', alignItems: 'center', gap: 6, margin: '14px 0 6px', fontSize: 12, fontWeight: 600, color: colors.secondary },
-  card: { border: `1px solid ${colors.border}`, borderRadius: 10, padding: '8px 10px', marginBottom: 8, background: 'transparent' },
-  cardTitle: { fontWeight: 600, fontSize: 13.5, color: colors.label, wordBreak: 'break-word' },
-  meta: { fontSize: 11.5, color: colors.tertiary, marginTop: 2, wordBreak: 'break-all' },
-  tags: { display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 4 },
-  tag: { fontSize: 11, padding: '1px 6px', borderRadius: 999, border: `1px solid ${colors.border}`, color: colors.secondary },
-  row: { display: 'flex', alignItems: 'center', gap: 6 },
-  badge: { fontSize: 11, padding: '1px 6px', borderRadius: 6, border: `1px solid ${colors.border}`, color: colors.secondary, whiteSpace: 'nowrap' },
-  error: { color: colors.danger, fontSize: 12, margin: '4px 0' },
-  ok: { color: colors.accent, fontSize: 12, margin: '4px 0' },
-  form: { border: `1px solid ${colors.border}`, borderRadius: 10, padding: 10, margin: '8px 0', display: 'flex', flexDirection: 'column', gap: 6 },
-  fieldLabel: { fontSize: 12, color: colors.secondary },
-  empty: { color: colors.tertiary, textAlign: 'center', padding: '24px 8px', fontSize: 12.5 },
-  section: { marginBottom: 14 },
-  disableBar: { display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0, padding: '0 12px 6px', flexWrap: 'wrap' },
-  disabledBadge: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6, flexShrink: 0, margin: '0 12px 6px', padding: '4px 10px', borderRadius: 10, border: `1px solid ${colors.danger}`, color: colors.danger, fontSize: 12, lineHeight: 1.4 },
-  treeWrap: { padding: '0 12px 4px' },
-  nodeRow: { display: 'flex', alignItems: 'flex-start', gap: 6, marginBottom: 6 },
-  indent: { flexShrink: 0, width: 18, display: 'flex', justifyContent: 'center', paddingTop: 4, color: colors.tertiary, fontSize: 11, cursor: 'pointer', userSelect: 'none' },
-  progressDot: { flexShrink: 0, width: 9, height: 9, borderRadius: 999, marginTop: 5 },
-  nodeBody: { flex: 1, minWidth: 0 },
-  nodeLine: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
-  body: { fontSize: 12.5, color: colors.label, whiteSpace: 'pre-wrap', marginTop: 4, wordBreak: 'break-word' },
-  summary: { fontSize: 12, color: colors.secondary, marginTop: 4, wordBreak: 'break-word' },
-  actions: { display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 5 },
-  actionBtn: { fontSize: 11.5, padding: '1px 7px', height: 22, borderRadius: 6, border: `1px solid ${colors.border}`, background: 'transparent', color: colors.secondary, cursor: 'pointer', whiteSpace: 'nowrap' },
-  statusSelect: { height: 22, padding: '0 4px', borderRadius: 6, border: `1px solid ${colors.border}`, background: 'transparent', color: colors.label, fontSize: 11.5 },
-  kindBadge: { fontSize: 11, padding: '1px 6px', borderRadius: 6, whiteSpace: 'nowrap', fontWeight: 600 },
-  formsArea: { flexShrink: 0, maxHeight: '56vh', overflowY: 'auto', padding: '0 12px' },
-  panelCard: { border: `1px solid ${colors.border}`, borderRadius: 10, padding: 10, marginBottom: 8, display: 'flex', flexDirection: 'column', gap: 6 },
-  historyItem: { borderBottom: `1px dashed ${colors.border}`, padding: '4px 0', fontSize: 12 },
-}
+const STATUS_CLASS: Record<string, string> = { todo: 'wugu-status-todo', doing: 'wugu-status-doing', done: 'wugu-status-done' }
 
 type PanelProps = Partial<PanelDeps> & { [k: string]: unknown }
 type EditingState = { mode: 'new-theme' } | { mode: 'new-child'; parent: Item } | { mode: 'edit'; item: Item } | null
@@ -89,6 +35,20 @@ function progressDot(it: Item): ProgressDot {
 function firstLine(body: string, n: number): string {
   const line = (body.split(/\r?\n/).find((l) => l.trim()) ?? '').trim()
   return line.length > n ? `${line.slice(0, n)}…` : line
+}
+function cx(...parts: Array<string | false | null | undefined>): string {
+  return parts.filter(Boolean).join(' ')
+}
+
+/** 进度点（琥珀=未完成 / 绿=全部完成）；无色时不占视觉（保留占位对齐） */
+function ProgressDotView(props: { item: Item }): React.ReactElement {
+  const dot = progressDot(props.item)
+  if (dot === 'none') return h('span', { className: 'wugu-progress-dot', style: { background: 'transparent', boxShadow: 'none' }, 'aria-hidden': true })
+  return h('span', {
+    className: 'wugu-progress-dot',
+    style: { background: dot === 'green' ? '#16a34a' : '#d97706', color: dot === 'green' ? '#16a34a' : '#d97706' },
+    title: dot === 'green' ? `${T.allDone}（${props.item.progress.done}/${props.item.progress.total}）` : `${T.childrenProgress} ${props.item.progress.done}/${props.item.progress.total}`,
+  })
 }
 
 export function BoardPanel(props: PanelProps): React.ReactElement {
@@ -385,67 +345,84 @@ export function BoardPanel(props: PanelProps): React.ReactElement {
     await reloadAfterWrite()
   }, [workspaceHint, sessionId, api, reportErr, reloadAfterWrite, flash])
 
-  // ── 渲染：节点行（递归树） ──
+  // ── 渲染：节点卡片（递归树） ──
   function renderNode(it: Item, depth: number, keyPrefix: string): React.ReactElement {
     const kind = kindOf(it)
     const hasLoaded = childrenByParent[it.id] !== undefined
     const loadedIds = hasLoaded ? childrenByParent[it.id]!.ids : []
     const liveKids = live.liveChildren(it.id)
-    const loadedSet = new Set(loadedIds)
-    const kids = liveKids.length > 0 ? liveKids : loadedIds.filter((id) => live.visible(nodesById.get(id)!))
+    const kids = liveKids.length > 0 ? liveKids : loadedIds.filter((id) => { const k = nodesById.get(id); return !!k && live.visible(k) })
+    // 按「显示已完成」过滤任务终态
+    const visibleKids = showDone ? kids : kids.filter((id) => { const k = nodesById.get(id); return !(k && k.kind === 'task' && k.status === 'done') })
     const kidTotal = childrenByParent[it.id]?.total ?? kids.length
     const isCollapsed = collapsedIds.has(it.id)
     const expanded = (expandedIds.has(it.id) || hasLoaded) && !isCollapsed
     const showKids = q !== '' || kindFilter !== ''
     const shouldShow = showKids ? true : expanded
-    const dot = progressDot(it)
     const archivedSelf = it.archivedAt !== null
     const matched = matchesQuery(it)
     const pinned = it.pinnedAt !== null
-    return h('div', { key: `${keyPrefix}:${it.id}`, className: 'wugu-node', 'data-id': it.id, style: { marginBottom: 2 } },
-      h('div', { style: styles.nodeRow },
-        h('div', { style: styles.indent, role: 'button', title: (shouldShow || kids.length > 0) ? (toToggleCollapsed(it) ? '展开' : '收起') : '无子条目', onClick: () => { if (toToggleCollapsed(it)) void expand(it); else collapse(it) } },
-          kids.length > 0 || it.progress.total > 0 || true ? (toToggleCollapsed(it) ? '▸' : '▾') : '·'),
-        dot !== 'none' ? h('span', { style: { ...styles.progressDot, background: dot === 'green' ? colors.green : colors.amber }, title: dot === 'green' ? T.allDone : `${T.childrenProgress} ${it.progress.done}/${it.progress.total}` }) : h('span', { style: { ...styles.progressDot, background: 'transparent' } }),
-        h('div', { style: styles.nodeBody },
-          h('div', { style: styles.nodeLine },
-            h('span', { style: { ...styles.kindBadge, color: kind === 'task' ? '#1d4ed8' : '#0f766e', border: `1px solid ${kind === 'task' ? '#1d4ed833' : '#0f766e33'}` } }, kind === 'task' ? T.kindTask : T.kindInfo),
-            kind === 'task' && !archivedSelf
-              ? h('select', {
-                  'aria-label': T.statusLabel, value: it.status ?? 'todo', style: { ...styles.statusSelect, color: STATUS_COLOR[it.status ?? 'todo'] ?? colors.label, borderColor: STATUS_COLOR[it.status ?? 'todo'] ?? colors.border },
-                  onClick: (e: any) => e.stopPropagation(),
-                  onChange: (e: any) => void changeStatus(it, e.target.value),
-                }, (['todo', 'doing', 'done'] as const).map((s) => h('option', { key: s, value: s }, STATUS_LABEL[s] ?? s)))
+    const togglable = toToggleCollapsed(it)
+    const treeCounts = it.tree ?? { direct: kids.length, total: it.progress.total }
+    const directCount = treeCounts.direct
+    const hasChildren = directCount > 0
+    return h('div', { key: `${keyPrefix}:${it.id}`, className: 'wugu-node', 'data-id': it.id },
+      h('div', { className: 'wugu-node-card' },
+        h('div', { className: 'wugu-node-row' },
+          h('button', {
+            type: 'button', className: 'wugu-indent', disabled: !hasChildren,
+            title: !hasChildren ? '无子条目' : (togglable ? T.expand : T.collapse),
+            'aria-expanded': togglable,
+            onClick: () => { if (togglable) void expand(it); else if (hasChildren) collapse(it) },
+          }, hasChildren ? (togglable ? '▸' : '▾') : '·'),
+          h(ProgressDotView, { item: it }),
+          h('div', { className: 'wugu-node-body' },
+            h('div', { className: 'wugu-node-line' },
+              h('span', { className: cx('wugu-kind-badge', kind === 'task' ? 'wugu-kind-task' : 'wugu-kind-info') }, kind === 'task' ? T.kindTask : T.kindInfo),
+              pinned ? h('span', { className: 'wugu-pin-mark', title: T.pinnedLabel }, '📌') : null,
+              kind === 'task' && !archivedSelf
+                ? h('select', {
+                    'aria-label': T.statusLabel, value: it.status ?? 'todo',
+                    className: cx('wugu-status-select', STATUS_CLASS[it.status ?? 'todo']),
+                    onClick: (e: any) => e.stopPropagation(),
+                    onChange: (e: any) => void changeStatus(it, e.target.value),
+                  }, (['todo', 'doing', 'done'] as const).map((s) => h('option', { key: s, value: s }, STATUS_LABEL[s] ?? s)))
+                : kind === 'task' && archivedSelf
+                  ? h('span', { className: cx('wugu-chip-badge', STATUS_CLASS[it.status ?? 'todo']) }, STATUS_LABEL[it.status ?? 'todo'] ?? it.status)
+                  : null,
+              h('span', { className: cx('wugu-node-title', archivedSelf && 'wugu-node-title-archived') }, it.title),
+              h('span', {
+                className: 'wugu-child-count',
+                'data-empty': !hasChildren,
+                'data-has-children': hasChildren,
+                title: hasChildren ? `${T.childCount}：${directCount}${treeCounts.total > directCount ? ` · ${T.descendantCount}：${treeCounts.total}` : ''}` : `无${T.childCount}`,
+              }, `${directCount} ${T.childCount}`),
+            ),
+            it.body.trim() && (showKids || shouldShow || pinned || matched)
+              ? h('div', { className: 'wugu-summary' }, firstLine(it.body, 110))
               : null,
-            kind === 'task' && archivedSelf ? h('span', { style: { ...styles.badge, color: STATUS_COLOR[it.status ?? 'todo'] } }, STATUS_LABEL[it.status ?? 'todo'] ?? it.status) : null,
-            pinned ? h('span', { style: { ...styles.badge, borderColor: colors.accent, color: colors.accent } }, '📌') : null,
-            h('span', { style: { ...styles.cardTitle, flex: 1, minWidth: 0, opacity: archivedSelf ? 0.6 : 1 } }, it.title),
-            h('span', { style: { ...styles.meta, marginTop: 0, fontSize: 11 } }, it.kind === 'task' ? `${it.progress.done}/${it.progress.total}` : (it.progress.total > 0 ? `${T.progress} ${it.progress.done}/${it.progress.total}` : '')),
+            it.tags.length > 0 ? h('div', { className: 'wugu-tags' }, it.tags.map((t) => h('span', { key: t, className: 'wugu-tag' }, t))) : null,
+            h('div', { className: 'wugu-actions' },
+              h('button', { type: 'button', className: 'wugu-action', onClick: () => void quoteItem(it), title: '引用到输入框' }, T.quote),
+              !archivedSelf ? h('button', { type: 'button', className: 'wugu-action', onClick: () => setEditing({ mode: 'new-child', parent: it }) }, '＋ ' + T.addChild) : null,
+              !archivedSelf ? h('button', { type: 'button', className: 'wugu-action', onClick: () => setEditing({ mode: 'edit', item: it }) }, T.edit) : null,
+              !archivedSelf ? h('button', { type: 'button', className: 'wugu-action', onClick: () => void togglePin(it) }, pinned ? T.unpinItem : T.pinItem) : null,
+              !archivedSelf ? h('button', { type: 'button', className: 'wugu-action', onClick: () => setMoving(it) }, T.move) : null,
+              h('button', { type: 'button', className: 'wugu-action', onClick: () => void openHistory(it) }, `🕘 ${T.history}`),
+              archivedSelf
+                ? h('button', { type: 'button', className: 'wugu-action', onClick: () => void archive(it, true) }, T.restore)
+                : h('button', { type: 'button', className: 'wugu-action', onClick: () => void archive(it, false) }, T.archive),
+              h('button', { type: 'button', className: 'wugu-action wugu-action-danger', onClick: () => void deleteNode(it) }, T.delete),
+            ),
+            h('div', { className: 'wugu-meta' }, `#${it.id} · ${timeAgo(it.updatedAt)} · v${it.version}${it.parentId === null ? '' : ` · ${T.depth ?? '层级'} ${it.depth}`}`),
           ),
-          it.body.trim() && (showKids || shouldShow || pinned || matched)
-            ? h('div', { style: styles.summary }, firstLine(it.body, 100))
-            : null,
-          it.tags.length > 0 ? h('div', { style: styles.tags }, it.tags.map((t) => h('span', { key: t, style: styles.tag }, t))) : null,
-          h('div', { style: styles.actions },
-            h('button', { type: 'button', style: styles.actionBtn, onClick: () => void quoteItem(it), title: '引用到输入框' }, T.quote),
-            !archivedSelf ? h('button', { type: 'button', style: styles.actionBtn, onClick: () => setEditing({ mode: 'new-child', parent: it }) }, '＋ ' + T.addChild) : null,
-            !archivedSelf ? h('button', { type: 'button', style: styles.actionBtn, onClick: () => setEditing({ mode: 'edit', item: it }) }, T.edit) : null,
-            !archivedSelf ? h('button', { type: 'button', style: styles.actionBtn, onClick: () => void togglePin(it) }, pinned ? T.unpinItem : T.pinItem) : null,
-            !archivedSelf ? h('button', { type: 'button', style: styles.actionBtn, onClick: () => setMoving(it) }, T.move) : null,
-            h('button', { type: 'button', style: styles.actionBtn, onClick: () => void openHistory(it) }, `🕘 ${T.history}`),
-            archivedSelf
-              ? h('button', { type: 'button', style: styles.actionBtn, onClick: () => void archive(it, true) }, T.restore)
-              : h('button', { type: 'button', style: styles.actionBtn, onClick: () => void archive(it, false) }, T.archive),
-            h('button', { type: 'button', style: { ...styles.actionBtn, color: colors.danger, borderColor: colors.danger }, onClick: () => void deleteNode(it) }, T.delete),
-          ),
-          h('div', { style: styles.meta }, `#${it.id} · ${timeAgo(it.updatedAt)} · v${it.version}${it.parentId === null ? '' : ` · ${T.depth ?? '层级'} ${it.depth}`}`),
         ),
       ),
-      shouldShow && kids.length > 0
-        ? h('div', { style: { marginLeft: Math.min(depth + 1, 20) * 14, borderLeft: `1px solid ${colors.border}`, paddingLeft: 8 } },
-            kids.map((kid) => { const k = nodesById.get(kid); return k ? renderNode(k, depth + 1, `${keyPrefix}/${it.id}`) : null }),
+      shouldShow && visibleKids.length > 0
+        ? h('div', { className: 'wugu-children' },
+            visibleKids.map((kid) => { const k = nodesById.get(kid); return k ? renderNode(k, depth + 1, `${keyPrefix}/${it.id}`) : null }),
             childrenByParent[it.id]?.nextOffset !== null && childrenByParent[it.id]?.nextOffset !== undefined
-              ? h('button', { type: 'button', style: { ...styles.actionBtn, marginBottom: 6 }, onClick: () => void loadChildren(it, childrenByParent[it.id]!.nextOffset ?? 0) }, `${T.moreChildren} (${kids.length}/${kidTotal})`)
+              ? h('button', { type: 'button', className: 'wugu-btn wugu-btn-sm wugu-load-more', onClick: () => void loadChildren(it, childrenByParent[it.id]!.nextOffset ?? 0) }, `${T.moreChildren} (${visibleKids.length}/${kidTotal})`)
               : null,
           )
         : null,
@@ -453,7 +430,7 @@ export function BoardPanel(props: PanelProps): React.ReactElement {
   }
 
   function toToggleCollapsed(it: Item): boolean {
-    const hasKids = live.liveChildren(it.id).length > 0 || (childrenByParent[it.id]?.total ?? 0) > 0 || it.progress.total > 0
+    const hasKids = live.liveChildren(it.id).length > 0 || (childrenByParent[it.id]?.total ?? 0) > 0 || (it.tree?.direct ?? it.progress.total) > 0
     if (!hasKids) return false
     const isCollapsed = collapsedIds.has(it.id)
     const expanded = (expandedIds.has(it.id) || childrenByParent[it.id] !== undefined) && !isCollapsed
@@ -474,56 +451,61 @@ export function BoardPanel(props: PanelProps): React.ReactElement {
   }, [nodesById, showArchive, live])
 
   if (view === 'manage') {
-    return h('div', { style: styles.root, className: 'wugu-panel wugu-panel-manage' },
+    return h('div', { className: 'wugu-panel wugu-panel-manage' },
       h(ManageView, { api, workspaceHint: workspaceHint ?? '', onBack: () => { setView('board'); if (workspaceHint) void refresh(workspaceHint) } }),
     )
   }
 
-  return h('div', { style: styles.root, className: 'wugu-panel' },
-    h('div', { style: styles.topbar },
-      h('select', { style: styles.select, value: boardId, 'aria-label': T.board, onChange: (e: any) => setBoardId(e.target.value) },
+  return h('div', { className: 'wugu-panel' },
+    // 顶栏：板切换 + 管理入口
+    h('div', { className: 'wugu-topbar' },
+      h('select', { className: 'wugu-select', value: boardId, 'aria-label': T.board, onChange: (e: any) => setBoardId(e.target.value) },
         boards.map((b) => h('option', { key: b.id, value: b.id }, `${b.kind === 'shared' ? '共享 · ' : b.kind === 'primary' && b.memberWorkspaceIds.length > 1 ? '共板 · ' : ''}${b.name}`))),
-      h('button', { type: 'button', style: styles.btn, onClick: () => setView('manage') }, T.manage),
+      h('button', { type: 'button', className: 'wugu-btn wugu-btn-sm', onClick: () => setView('manage') }, T.manage),
     ),
-    error ? h('div', { style: { ...styles.error, padding: '0 12px' } }, error, ' ', h('button', { type: 'button', style: { ...styles.btn, ...styles.btnSmall }, onClick: () => setError(null) }, '×')) : null,
-    info ? h('div', { style: { ...styles.ok, padding: '0 12px' } }, info) : null,
+    error ? h('div', { className: 'wugu-error', style: { padding: '0 12px' } }, error, ' ', h('button', { type: 'button', className: 'wugu-btn wugu-btn-sm', onClick: () => setError(null) }, '×')) : null,
+    info ? h('div', { className: 'wugu-ok', style: { padding: '0 12px' } }, info) : null,
 
     // 暂时禁用开关：未禁用 → 中性灰；已禁用 → 红色底白字（点一下恢复）
-    h('div', { style: styles.disableBar, className: 'wugu-disable-bar' },
-      h('button', { type: 'button', style: toggleChipStyle(disabledState.workspaceDisabled), title: disabledState.workspaceDisabled ? T.enableWorkspace : T.disableWorkspace, 'aria-pressed': disabledState.workspaceDisabled, onClick: () => void toggleDisable('workspace', !disabledState.workspaceDisabled) }, disabledState.workspaceDisabled ? `🔓 ${T.toggleWorkspaceOff}` : `⏸ ${T.toggleWorkspaceOn}`),
-      h('button', { type: 'button', style: toggleChipStyle(disabledState.sessionDisabled), title: disabledState.sessionDisabled ? T.enableSession : T.disableSession, 'aria-pressed': disabledState.sessionDisabled, onClick: () => void toggleDisable('session', !disabledState.sessionDisabled) }, disabledState.sessionDisabled ? `🔓 ${T.toggleSessionOff}` : `⏸ ${T.toggleSessionOn}`),
+    h('div', { className: 'wugu-disable-bar' },
+      h('button', { type: 'button', className: 'wugu-chip', title: disabledState.workspaceDisabled ? T.enableWorkspace : T.disableWorkspace, 'aria-pressed': disabledState.workspaceDisabled, onClick: () => void toggleDisable('workspace', !disabledState.workspaceDisabled) }, disabledState.workspaceDisabled ? `🔓 ${T.toggleWorkspaceOff}` : `⏸ ${T.toggleWorkspaceOn}`),
+      h('button', { type: 'button', className: 'wugu-chip', title: disabledState.sessionDisabled ? T.enableSession : T.disableSession, 'aria-pressed': disabledState.sessionDisabled, onClick: () => void toggleDisable('session', !disabledState.sessionDisabled) }, disabledState.sessionDisabled ? `🔓 ${T.toggleSessionOff}` : `⏸ ${T.toggleSessionOn}`),
     ),
     disabledState.disabled
-      ? h('div', { style: styles.disabledBadge, className: 'wugu-disabled-badge' },
+      ? h('div', { className: 'wugu-disabled-badge' },
           h('span', { style: { fontWeight: 600 } }, `⚠ ${disabledState.scope === 'workspace' ? T.disabledWorkspaceBadge : T.disabledSessionBadge}`),
-          h('span', { style: { color: colors.tertiary } }, T.disabledNote))
+          h('span', { style: { color: 'var(--dsw-alias-label-tertiary)' } }, T.disabledNote))
       : null,
 
-    h('div', { style: styles.pinnedWrap, className: 'wugu-pinned' },
-      h('div', { style: { ...styles.groupTitle, margin: '0 0 6px' } }, `📌 ${T.pinned} (${pinnedItems.length})`),
+    // 置顶区
+    h('div', { className: 'wugu-pinned' },
+      h('div', { className: 'wugu-section-title', style: { marginTop: 0, marginBottom: 6 } }, `📌 ${T.pinned}`, h('span', { className: 'wugu-pin-count' }, pinnedItems.length)),
       pinnedItems.length === 0
-        ? h('div', { style: { fontSize: 12, color: colors.tertiary } }, T.noPinned)
+        ? h('div', { style: { fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' } }, T.noPinned)
         : pinnedItems.map((it) => h(PinnedCard, { key: `pin:${it.id}`, item: it, onQuote: quoteItem, onOpen: () => setEditing({ mode: 'edit', item: it }) })),
     ),
 
-    h('div', { style: { display: 'flex', gap: 6, padding: '8px 12px 6px', alignItems: 'center' } },
-      h('input', { style: { ...styles.input, flex: 1 }, placeholder: T.search, value: query, onChange: (e: any) => setQuery(e.target.value) }),
-      h('select', { style: { ...styles.select, flex: 'none', width: 96 }, value: kindFilter, onChange: (e: any) => setKindFilter(e.target.value), 'aria-label': T.filterKind },
-        h('option', { value: '' }, T.filterKind),
-        h('option', { value: 'info' }, T.info),
-        h('option', { value: 'task' }, T.task),
+    // 工具行：搜索 + 筛选 + 新建主题 + 过滤开关
+    h('div', { className: 'wugu-toolbar' },
+      h('div', { className: 'wugu-search-group' },
+        h('div', { className: 'wugu-toolbar-row' },
+          h('input', { className: 'wugu-input', style: { flex: 1 }, placeholder: T.search, value: query, onChange: (e: any) => setQuery(e.target.value) }),
+          h('select', { className: 'wugu-select', value: kindFilter, onChange: (e: any) => setKindFilter(e.target.value), 'aria-label': T.filterKind },
+            h('option', { value: '' }, T.filterKind),
+            h('option', { value: 'info' }, T.info),
+            h('option', { value: 'task' }, T.task),
+          ),
+        ),
+        h('div', { className: 'wugu-toolbar-row' },
+          h('button', { type: 'button', className: 'wugu-btn wugu-btn-primary', style: { flex: 1 }, onClick: () => setEditing({ mode: 'new-theme' }) }, T.newTheme),
+          h('label', { className: 'wugu-toggle' }, h('input', { type: 'checkbox', checked: showArchive, onChange: (e: any) => setShowArchive(e.target.checked) }), T.archived),
+          h('label', { className: 'wugu-toggle' }, h('input', { type: 'checkbox', checked: showDone, onChange: (e: any) => setShowDone(e.target.checked) }), T.showDone),
+        ),
       ),
-    ),
-    h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', padding: '0 12px 6px' } },
-      h('button', { type: 'button', style: { ...styles.btn, ...styles.btnPrimary, flex: 1 }, onClick: () => setEditing({ mode: 'new-theme' }) }, T.newTheme),
-      h('label', { style: { ...styles.row, fontSize: 12, color: colors.secondary, cursor: 'pointer', whiteSpace: 'nowrap' } },
-        h('input', { type: 'checkbox', checked: showArchive, onChange: (e: any) => setShowArchive(e.target.checked) }), T.archived),
-      h('label', { style: { ...styles.row, fontSize: 12, color: colors.secondary, cursor: 'pointer', whiteSpace: 'nowrap' } },
-        h('input', { type: 'checkbox', checked: showDone, onChange: (e: any) => setShowDone(e.target.checked) }), T.showDone),
     ),
 
     // 内联表单区（新建 / 编辑 / 移动 / 历史）
-    h('div', { style: styles.formsArea },
+    h('div', { className: 'wugu-forms' },
       editing !== null
         ? h(ItemForm, {
             key: editing.mode === 'edit' ? `${editing.item.id}:${editing.item.version}` : editing.mode,
@@ -558,34 +540,35 @@ export function BoardPanel(props: PanelProps): React.ReactElement {
           })
         : null,
       moving !== null
-        ? h(MovePanel, { item: moving, nodes: items.filter((it) => it.boardId === moving.boardId && it.parentId === null || it.boardId === moving.boardId), live, nodesById, onCancel: () => setMoving(null), onMove: (parentId, index) => void submitMove(moving, { parentId, index }) })
+        ? h(MovePanel, { item: moving, nodes: items.filter((it) => it.boardId === moving.boardId), live, nodesById, onCancel: () => setMoving(null), onMove: (parentId, index) => void submitMove(moving, { parentId, index }) })
         : null,
       historyOf !== null
         ? h(HistoryPanel, { item: historyOf, history, busy: historyBusy, onMore: () => void moreHistory(), onClose: () => { setHistoryOf(null); setHistory(null) } })
         : null,
     ),
 
-    h('div', { style: styles.scroll },
+    // 树列表
+    h('div', { className: 'wugu-scroll' },
       loading && items.length === 0
-        ? h('div', { style: styles.empty }, T.loading)
+        ? h('div', { className: 'wugu-empty' }, T.loading)
         : roots.length === 0 && archivedRoots.length === 0
-          ? h('div', { style: styles.empty }, h('div', null, T.empty), h('div', { style: { marginTop: 6 } }, T.emptyHint))
+          ? h('div', { className: 'wugu-empty' }, h('div', null, T.empty), h('div', { style: { marginTop: 6 } }, T.emptyHint))
           : h(React.Fragment, null,
               roots.map((r) => renderNode(r, 0, 'root')),
               archivedRoots.length > 0
-                ? h('div', { style: styles.groupTitle }, `🗄 ${T.archived} (${archivedRoots.length})`)
+                ? h('div', { className: 'wugu-section-title' }, `🗄 ${T.archived} (${archivedRoots.length})`)
                 : null,
               archivedRoots.map((r) => {
                 const hiddenKids = [...nodesById.values()].filter((n) => n.parentId === r.id && !live.visible(n))
-                return h('div', { key: `arch:${r.id}`, style: { ...styles.card, marginBottom: 6 } },
-                  h('div', { style: styles.row },
-                    h('span', { style: styles.cardTitle, flex: 1 }, r.title),
-                    r.archivedAt !== null ? h('button', { type: 'button', style: styles.actionBtn, onClick: () => void archive(r, true) }, T.restore) : null,
-                    h('button', { type: 'button', style: styles.actionBtn, onClick: () => void openHistory(r) }, `🕘 ${T.history}`),
+                return h('div', { key: `arch:${r.id}`, className: 'wugu-node-card', style: { marginBottom: 6 } },
+                  h('div', { className: 'wugu-row' },
+                    h('span', { className: 'wugu-node-title', style: { flex: 1 } }, r.title),
+                    r.archivedAt !== null ? h('button', { type: 'button', className: 'wugu-action', onClick: () => void archive(r, true) }, T.restore) : null,
+                    h('button', { type: 'button', className: 'wugu-action', onClick: () => void openHistory(r) }, `🕘 ${T.history}`),
                   ),
-                  h('div', { style: styles.meta }, `#${r.id}${r.archivedAt !== null ? ' · ' + T.archived : ''}${hiddenKids.length > 0 ? ` · ${hiddenKids.length} ${T.nodes} ${T.archived}` : ''}`),
+                  h('div', { className: 'wugu-meta' }, `#${r.id}${r.archivedAt !== null ? ' · ' + T.archived : ''}${hiddenKids.length > 0 ? ` · ${hiddenKids.length} ${T.nodes} ${T.archived}` : ''}`),
                   hiddenKids.length > 0
-                    ? h('div', { style: { marginTop: 4 } }, hiddenKids.map((c) => h('div', { key: c.id, style: styles.meta }, `• ${c.title} (#${c.id})`)))
+                    ? h('div', { style: { marginTop: 4 } }, hiddenKids.map((c) => h('div', { key: c.id, className: 'wugu-meta' }, `• ${c.title} (#${c.id})`)))
                     : null,
                 )
               }),
@@ -598,15 +581,15 @@ export function BoardPanel(props: PanelProps): React.ReactElement {
 function PinnedCard(props: { item: Item; onQuote: (it: Item) => void; onOpen: () => void }): React.ReactElement {
   const { item } = props
   const kind = kindOf(item)
-  return h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, padding: '3px 0' }, className: 'wugu-pin-card' },
-    h('span', { style: { ...styles.badge, color: kind === 'task' ? '#1d4ed8' : '#0f766e' } }, kind === 'task' ? T.kindTask : T.kindInfo),
-    item.kind === 'task' && item.status ? h('span', { style: { ...styles.badge, color: STATUS_COLOR[item.status] } }, STATUS_LABEL[item.status] ?? item.status) : null,
-    h('button', { type: 'button', title: item.title, style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', textAlign: 'left', background: 'transparent', border: 'none', color: colors.label, cursor: 'pointer', fontSize: 13, fontWeight: 600, padding: 0 }, onClick: props.onOpen }, item.title),
-    h('button', { type: 'button', style: { ...styles.btn, ...styles.btnSmall }, onClick: () => props.onQuote(item), title: '引用到输入框' }, T.quote),
+  return h('div', { className: 'wugu-pin-card' },
+    h('span', { className: cx('wugu-kind-badge', kind === 'task' ? 'wugu-kind-task' : 'wugu-kind-info') }, kind === 'task' ? T.kindTask : T.kindInfo),
+    item.kind === 'task' && item.status ? h('span', { className: cx('wugu-chip-badge', STATUS_CLASS[item.status]) }, STATUS_LABEL[item.status] ?? item.status) : null,
+    h('button', { type: 'button', title: item.title, className: 'wugu-pin-title', onClick: props.onOpen }, item.title),
+    h('button', { type: 'button', className: 'wugu-btn wugu-btn-sm', onClick: () => props.onQuote(item), title: '引用到输入框' }, T.quote),
   )
 }
 
-// ── 移动面板（同板改父：选择目标父节点；根节点不动） ──
+// ── 移动面板（同板改父：选择目标父节点） ──
 function MovePanel(props: {
   item: Item
   nodes: Item[]
@@ -618,7 +601,6 @@ function MovePanel(props: {
   const { item } = props
   const [target, setTarget] = useState<string>('')
   const [indexText, setIndexText] = useState<string>('')
-  // 候选父：同板未归档可见节点（排除自身与后代；根节点不能作为被移动对象，但可作为候选父）
   const all = props.nodes
   const isDescendant = (cand: Item): boolean => {
     let cur: Item | undefined = cand
@@ -631,8 +613,6 @@ function MovePanel(props: {
   }
   const candidates = all.filter((n) => n.boardId === item.boardId && n.parentId === null && n.id !== item.id && !isDescendant(n))
   const subtree = all.filter((n) => n.id !== item.id && isDescendant(n))
-  // 候选只列：根节点（可作为新的父节点）+ 所有未被排除的可见节点
-  const options = all.filter((n) => n.id !== item.id && !subtree.some((s) => s.id === n.id) && n.parentId !== null && n.archivedAt === null)
   // 广度优先，带上缩进路径
   const rows: Array<{ id: string; label: string; depth: number }> = []
   const walk = (parentId: string | null, depth: number, seen: Set<string>): void => {
@@ -646,27 +626,21 @@ function MovePanel(props: {
       walk(c.id, depth + 1, seen)
     }
   }
-  for (const r of candidates.filter((r) => r.id !== item.id)) {
-    walk(r.id, 1, new Set())
-  }
-  // 根候选（仅当被移动节点是子条目时，可以移到无父？规则：子条目不能移到顶层，根不可换父）
-  const canPickRoot = false
-  return h('div', { style: styles.panelCard, className: 'wugu-move-panel' },
-    h('div', { style: { fontWeight: 600 } }, `${T.move} · #${item.id} ${item.title}`),
-    h('div', { style: styles.fieldLabel }, T.movePick),
+  for (const r of candidates.filter((r) => r.id !== item.id)) walk(r.id, 1, new Set())
+  return h('div', { className: 'wugu-panel-card wugu-move-panel' },
+    h('div', { className: 'wugu-form-title' }, `${T.move} · #${item.id} ${item.title}`),
+    h('div', { className: 'wugu-field-label' }, T.movePick),
     rows.length === 0
-      ? h('div', { style: styles.meta }, T.noChildren)
-      : h('select', { style: { ...styles.select, width: '100%' }, value: target, onChange: (e: any) => setTarget(e.target.value) },
+      ? h('div', { className: 'wugu-meta', style: { marginTop: 0 } }, T.noChildren)
+      : h('select', { className: 'wugu-select', value: target, onChange: (e: any) => setTarget(e.target.value) },
           h('option', { value: '' }, '—'),
           rows.map((r) => h('option', { key: r.id, value: r.id }, `${'　'.repeat(Math.min(r.depth, 6))}${r.label} (#${r.id})`)),
         ),
-    h('div', { style: styles.row },
-      h('label', { style: { ...styles.fieldLabel, flex: 1 } }, `${T.indexLabel ?? '同级位置'} (0 = 最前)`,
-        h('input', { style: { ...styles.input, marginTop: 2 }, value: indexText, placeholder: '留空 = 默认末尾', onChange: (e: any) => setIndexText(e.target.value) })),
-    ),
-    h('div', { style: { ...styles.row, justifyContent: 'flex-start' } },
-      h('button', { type: 'button', style: styles.btn, onClick: props.onCancel }, T.cancel),
-      h('button', { type: 'button', style: { ...styles.btn, ...styles.btnPrimary }, disabled: !target, onClick: () => {
+    h('label', { className: 'wugu-field-label' }, `${T.indexLabel ?? '同级位置'} (0 = 最前)`,
+      h('input', { className: 'wugu-input', style: { marginTop: 4 }, value: indexText, placeholder: '留空 = 默认末尾', onChange: (e: any) => setIndexText(e.target.value) })),
+    h('div', { className: 'wugu-form-foot' },
+      h('button', { type: 'button', className: 'wugu-btn', onClick: props.onCancel }, T.cancel),
+      h('button', { type: 'button', className: 'wugu-btn wugu-btn-primary', disabled: !target, onClick: () => {
         const idx = indexText.trim() === '' ? undefined : Number(indexText)
         props.onMove(target, idx === undefined || Number.isNaN(idx) ? undefined : idx)
       } }, T.move),
@@ -678,23 +652,23 @@ function MovePanel(props: {
 function HistoryPanel(props: { item: Item; history: HistoryPage | null; busy: boolean; onMore: () => void; onClose: () => void }): React.ReactElement {
   const { item, history } = props
   const opLabel = (op: string): string => ({ create: '创建', update: '更新', status: '状态', pin: '置顶', move: '移动', archive: '归档', restore: '恢复', delete: '删除' }[op] ?? op)
-  return h('div', { style: styles.panelCard, className: 'wugu-history-panel' },
-    h('div', { style: styles.row },
-      h('div', { style: { fontWeight: 600, flex: 1 } }, `🕘 ${T.historyTitle} · #${item.id} ${item.title}`),
-      h('button', { type: 'button', style: styles.actionBtn, onClick: props.onClose }, T.close),
+  return h('div', { className: 'wugu-panel-card wugu-history-panel' },
+    h('div', { className: 'wugu-row' },
+      h('div', { className: 'wugu-form-title', style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, `🕘 ${T.historyTitle} · #${item.id} ${item.title}`),
+      h('button', { type: 'button', className: 'wugu-action', onClick: props.onClose }, T.close),
     ),
-    !history ? h('div', { style: styles.meta }, T.loading) : history.records.length === 0 ? h('div', { style: styles.meta }, T.historyEmpty) : history.records.map((r: HistoryRow) => h('div', { key: r.id, style: styles.historyItem },
-      h('div', { style: styles.row },
-        h('span', { style: { ...styles.badge, color: r.op === 'delete' ? colors.danger : undefined } }, opLabel(r.op)),
-        r.field ? h('span', { style: styles.tag }, r.field) : null,
-        h('span', { style: { ...styles.meta, marginTop: 0, flex: 1 } }, `${new Date(r.at).toLocaleString('zh-CN', { hour12: false })}`),
-        h('span', { style: { ...styles.meta, marginTop: 0 } }, r.by === 'user' ? '👤 user' : (r.by || '')),
+    !history ? h('div', { className: 'wugu-meta', style: { marginTop: 0 } }, T.loading) : history.records.length === 0 ? h('div', { className: 'wugu-meta', style: { marginTop: 0 } }, T.historyEmpty) : history.records.map((r: HistoryRow) => h('div', { key: r.id, className: 'wugu-history-row' },
+      h('div', { className: 'wugu-row' },
+        h('span', { className: cx('wugu-chip-badge', r.op === 'delete' && 'wugu-action-danger') }, opLabel(r.op)),
+        r.field ? h('span', { className: 'wugu-tag' }, r.field) : null,
+        h('span', { className: 'wugu-meta', style: { marginTop: 0, flex: 1 } }, `${new Date(r.at).toLocaleString('zh-CN', { hour12: false })}`),
+        h('span', { className: 'wugu-meta', style: { marginTop: 0 } }, r.by === 'user' ? '👤 user' : (r.by || '')),
       ),
-      r.oldValue !== null && r.oldValue !== undefined ? h('div', { style: styles.meta }, `旧: ${previewValue(r.oldValue)}`) : null,
-      r.newValue !== null && r.newValue !== undefined ? h('div', { style: styles.meta }, `新: ${previewValue(r.newValue)}`) : null,
-      r.note ? h('div', { style: styles.meta }, r.note) : null,
+      r.oldValue !== null && r.oldValue !== undefined ? h('div', { className: 'wugu-history-values' }, `旧: ${previewValue(r.oldValue)}`) : null,
+      r.newValue !== null && r.newValue !== undefined ? h('div', { className: 'wugu-history-values' }, `新: ${previewValue(r.newValue)}`) : null,
+      r.note ? h('div', { className: 'wugu-history-values' }, r.note) : null,
     )),
-    history?.nextCursor ? h('button', { type: 'button', style: { ...styles.btn, ...styles.btnSmall, alignSelf: 'flex-start' }, disabled: props.busy, onClick: props.onMore }, props.busy ? T.loading : T.historyMore) : null,
+    history?.nextCursor ? h('button', { type: 'button', className: 'wugu-btn wugu-btn-sm', style: { alignSelf: 'flex-start' }, disabled: props.busy, onClick: props.onMore }, props.busy ? T.loading : T.historyMore) : null,
   )
 }
 function previewValue(v: unknown): string {
@@ -745,50 +719,49 @@ function ItemForm(props: {
   }
 
   const heading = editing.mode === 'new-theme' ? T.newTheme.replace('＋ ', '') : editing.mode === 'new-child' ? `${T.newChild} · ${T.parentLabel}: ${parent?.title ?? ''}` : `${T.edit} #${item?.id}`
-  return h('form', { style: styles.form, onSubmit: submit, className: 'wugu-form' },
-    h('div', { style: { fontWeight: 600 } }, heading),
+  return h('form', { className: 'wugu-panel-card wugu-form', onSubmit: submit },
+    h('div', { className: 'wugu-form-title' }, heading),
     isNew && editing.mode === 'new-theme'
-      ? h('label', { style: styles.fieldLabel }, T.board,
-          h('select', { style: { ...styles.select, width: '100%', marginTop: 2 }, value: boardId, onChange: (e: any) => setBoardId(e.target.value) },
+      ? h('label', { className: 'wugu-field-label' }, T.board,
+          h('select', { className: 'wugu-select', style: { marginTop: 4 }, value: boardId, onChange: (e: any) => setBoardId(e.target.value) },
             props.boards.map((b) => h('option', { key: b.id, value: b.id }, b.name))))
       : null,
-    item ? h('div', { style: styles.meta }, `${T.path}: ${item.path.map((p) => p.title).join(' › ')} · v${item.version}`) : null,
-    h('div', { style: { display: 'flex', gap: 6 } },
-      h('label', { style: { ...styles.fieldLabel, flex: 1 } }, T.kindLabel,
-        h('select', { style: { ...styles.select, width: '100%', marginTop: 2 }, value: kind, onChange: (e: any) => { setKind(e.target.value); if (e.target.value === 'task' && status !== 'todo' && status !== 'doing' && status !== 'done') setStatus('todo') } },
+    item ? h('div', { className: 'wugu-meta', style: { marginTop: 0 } }, `${T.path}: ${item.path.map((p) => p.title).join(' › ')} · v${item.version}`) : null,
+    h('div', { style: { display: 'flex', gap: 8 } },
+      h('label', { className: 'wugu-field-label', style: { flex: 1 } }, T.kindLabel,
+        h('select', { className: 'wugu-select', style: { marginTop: 4 }, value: kind, onChange: (e: any) => { setKind(e.target.value); if (e.target.value === 'task' && status !== 'todo' && status !== 'doing' && status !== 'done') setStatus('todo') } },
           h('option', { value: 'info' }, T.kindInfo), h('option', { value: 'task' }, T.kindTask))),
       kind === 'task'
-        ? h('label', { style: { ...styles.fieldLabel, flex: 1 } }, T.statusLabel,
-            h('select', { style: { ...styles.select, width: '100%', marginTop: 2 }, value: status, onChange: (e: any) => setStatus(e.target.value) },
+        ? h('label', { className: 'wugu-field-label', style: { flex: 1 } }, T.statusLabel,
+            h('select', { className: 'wugu-select', style: { marginTop: 4 }, value: status, onChange: (e: any) => setStatus(e.target.value) },
               (['todo', 'doing', 'done'] as const).map((s) => h('option', { key: s, value: s }, STATUS_LABEL[s] ?? s))))
-        : h('div', { style: { ...styles.fieldLabel, flex: 1, alignSelf: 'flex-end', paddingBottom: 6 } }, T.kindInfoHint),
+        : h('div', { className: 'wugu-meta', style: { flex: 1, alignSelf: 'flex-end', paddingBottom: 7, marginTop: 0 } }, T.kindInfoHint),
     ),
-    h('label', { style: styles.fieldLabel }, T.titleLabel,
-      h('input', { style: { ...styles.input, marginTop: 2 }, value: title, maxLength: 200, onChange: (e: any) => setTitle(e.target.value), placeholder: T.titlePlaceholder })),
-    h('label', { style: styles.fieldLabel }, T.bodyLabel,
-      h('textarea', { style: { ...styles.textarea, marginTop: 2 }, value: body, onChange: (e: any) => setBody(e.target.value), placeholder: T.bodyPlaceholder })),
+    h('label', { className: 'wugu-field-label' }, T.titleLabel,
+      h('input', { className: 'wugu-input', style: { marginTop: 4 }, value: title, maxLength: 200, onChange: (e: any) => setTitle(e.target.value), placeholder: T.titlePlaceholder })),
+    h('label', { className: 'wugu-field-label' }, T.bodyLabel,
+      h('textarea', { className: 'wugu-textarea', style: { marginTop: 4 }, value: body, onChange: (e: any) => setBody(e.target.value), placeholder: T.bodyPlaceholder })),
     item
       ? h('div', null,
-          h('button', { type: 'button', style: { ...styles.btn, ...styles.btnSmall }, onClick: () => setShowAppend((v) => !v) }, `＋ ${T.appendBody}`),
+          h('button', { type: 'button', className: 'wugu-btn wugu-btn-sm', onClick: () => setShowAppend((v) => !v) }, `＋ ${T.appendBody}`),
           showAppend
-            ? h('label', { style: { ...styles.fieldLabel, display: 'block', marginTop: 4 } }, T.appendBody,
-                h('textarea', { style: { ...styles.textarea, marginTop: 2, minHeight: 70 }, value: append, onChange: (e: any) => setAppend(e.target.value), placeholder: T.appendPlaceholder }))
+            ? h('label', { className: 'wugu-field-label', style: { display: 'block', marginTop: 6 } }, T.appendBody,
+                h('textarea', { className: 'wugu-textarea', style: { marginTop: 4, minHeight: 70 }, value: append, onChange: (e: any) => setAppend(e.target.value), placeholder: T.appendPlaceholder }))
             : null,
         )
       : null,
-    h('label', { style: styles.fieldLabel }, T.tagsLabel,
-      h('input', { style: { ...styles.input, marginTop: 2 }, value: tagsText, onChange: (e: any) => setTagsText(e.target.value), placeholder: T.tagsPlaceholder })),
-    h('label', { style: { ...styles.row, fontSize: 12.5, cursor: 'pointer' } },
+    h('label', { className: 'wugu-field-label' }, T.tagsLabel,
+      h('input', { className: 'wugu-input', style: { marginTop: 4 }, value: tagsText, onChange: (e: any) => setTagsText(e.target.value), placeholder: T.tagsPlaceholder })),
+    h('label', { className: 'wugu-toggle', style: { fontSize: 12.5 } },
       h('input', { type: 'checkbox', checked: pinned, onChange: (e: any) => setPinned(e.target.checked) }), T.pinnedLabel),
-    err ? h('div', { style: styles.error }, err) : null,
-    h('div', { style: { ...styles.row, justifyContent: 'flex-start' } },
-      h('button', { type: 'button', style: styles.btn, onClick: props.onCancel }, T.cancel),
-      h('button', { type: 'submit', style: { ...styles.btn, ...styles.btnPrimary }, disabled: busy }, busy ? '…' : T.save)),
+    err ? h('div', { className: 'wugu-error' }, err) : null,
+    h('div', { className: 'wugu-form-foot' },
+      h('button', { type: 'button', className: 'wugu-btn', onClick: props.onCancel }, T.cancel),
+      h('button', { type: 'submit', className: 'wugu-btn wugu-btn-primary', disabled: busy }, busy ? '…' : T.save)),
   )
 }
 
 // ── 管理视图（共享板 / 工作区连接/断开） ──
-
 function ManageView(props: { api: NonNullable<PanelDeps['api']>; workspaceHint: string; onBack: () => void }): React.ReactElement {
   const { api } = props
   const [shared, setShared] = useState<Array<{ board: Board; assignedWorkspaceIds: string[] }>>([])
@@ -830,88 +803,76 @@ function ManageView(props: { api: NonNullable<PanelDeps['api']>; workspaceHint: 
   }
 
   return h('div', { style: { display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 } },
-    h('div', { style: styles.topbar },
-      h('button', { type: 'button', style: styles.btn, onClick: props.onBack }, `← ${T.back}`),
-      h('div', { style: { fontWeight: 600, fontSize: 14 } }, T.manageTitle)),
-    err ? h('div', { style: { ...styles.error, padding: '0 12px' } }, err) : null,
-    msg ? h('div', { style: { ...styles.ok, padding: '0 12px' } }, msg) : null,
-    h('div', { style: styles.scroll },
-      h('div', { style: styles.section },
-        h('div', { style: { fontWeight: 600, margin: '6px 0' } }, T.sharedBoards),
-        h('div', { style: { ...styles.row, marginBottom: 8 } },
-          h('input', { style: styles.input, placeholder: T.newSharedPlaceholder, value: newName, onChange: (e: any) => setNewName(e.target.value) }),
-          h('button', { type: 'button', style: { ...styles.btn, ...styles.btnPrimary }, disabled: !newName.trim(), onClick: async () => { await run('createSharedBoard', { name: newName }, T.saved); setNewName('') } }, T.createShared),
-        ),
-        shared.length === 0 ? h('div', { style: { ...styles.empty, padding: '8px 0' } }, T.noShared) : null,
-        shared.map((s) => h('div', { key: s.board.id, style: styles.card },
-          h('div', { style: styles.row },
-            h('div', { style: { fontWeight: 600, flex: 1, wordBreak: 'break-word' } }, `${s.board.name}${s.board.archivedAt !== null ? '（已归档）' : ''}`),
-            h('span', { style: styles.meta }, s.board.stats.active + ' 活跃'),
-            h('button', { type: 'button', style: { ...styles.btn, ...styles.btnSmall }, onClick: () => {
+    h('div', { className: 'wugu-topbar' },
+      h('button', { type: 'button', className: 'wugu-btn wugu-btn-sm', onClick: props.onBack }, `← ${T.back}`),
+      h('div', { className: 'wugu-form-title' }, T.manageTitle)),
+    err ? h('div', { className: 'wugu-error', style: { padding: '0 12px' } }, err) : null,
+    msg ? h('div', { className: 'wugu-ok', style: { padding: '0 12px' } }, msg) : null,
+    h('div', { className: 'wugu-scroll' },
+      h('div', { className: 'wugu-manage-section' },
+        h('div', { className: 'wugu-section-title', style: { marginTop: 4 } }, T.sharedBoards),
+        h('div', { className: 'wugu-row', style: { marginBottom: 8 } },
+          h('input', { className: 'wugu-input', style: { flex: 1 }, placeholder: T.newSharedPlaceholder, value: newName, onChange: (e: any) => setNewName(e.target.value) }),
+          h('button', { type: 'button', className: 'wugu-btn wugu-btn-primary wugu-btn-sm', disabled: !newName.trim(), onClick: async () => { await run('createSharedBoard', { name: newName }, T.saved); setNewName('') } }, T.createShared)),
+        shared.length === 0 ? h('div', { className: 'wugu-empty', style: { padding: '8px 0' } }, T.noShared) : null,
+        shared.map((s) => h('div', { key: s.board.id, className: 'wugu-panel-card' },
+          h('div', { className: 'wugu-row' },
+            h('div', { className: 'wugu-form-title', style: { flex: 1, wordBreak: 'break-word' } }, `${s.board.name}${s.board.archivedAt !== null ? '（已归档）' : ''}`),
+            h('span', { className: 'wugu-meta', style: { marginTop: 0 } }, s.board.stats.active + ' 活跃'),
+            h('button', { type: 'button', className: 'wugu-btn wugu-btn-sm', onClick: () => {
               const promptFn = (globalThis as { prompt?: (msg?: string, def?: string) => string | null }).prompt
               const name = promptFn ? promptFn(T.boardName, s.board.name) : null
               if (name && name.trim()) void run('renameBoard', { boardId: s.board.id, name: name.trim() }, T.saved)
             } }, T.rename),
-            h('button', { type: 'button', style: { ...styles.btn, ...styles.btnSmall }, onClick: () => void run('archiveBoard', { boardId: s.board.id, restore: s.board.archivedAt !== null }, T.saved) }, s.board.archivedAt !== null ? T.restore : T.archive),
+            h('button', { type: 'button', className: 'wugu-btn wugu-btn-sm', onClick: () => void run('archiveBoard', { boardId: s.board.id, restore: s.board.archivedAt !== null }, T.saved) }, s.board.archivedAt !== null ? T.restore : T.archive),
           ),
-          h('div', { style: styles.meta }, `#${s.board.id} · ${s.assignedWorkspaceIds.length === 0 ? T.unassigned : `${s.assignedWorkspaceIds.length} ${T.members}`}`),
-          h('div', { style: { marginTop: 6 } },
-            h('div', { style: styles.fieldLabel }, T.assignWorkspaces),
+          h('div', { className: 'wugu-meta', style: { marginTop: 0 } }, `#${s.board.id} · ${s.assignedWorkspaceIds.length === 0 ? T.unassigned : `${s.assignedWorkspaceIds.length} ${T.members}`}`),
+          h('div', null,
+            h('div', { className: 'wugu-field-label' }, T.assignWorkspaces),
             workspaces.length === 0
-              ? h('div', { style: styles.meta }, '—')
-              : workspaces.map((w) => h('label', { key: w.workspaceId, style: { display: 'flex', gap: 6, alignItems: 'center', fontSize: 12.5, marginTop: 3, cursor: s.board.archivedAt !== null ? 'not-allowed' : 'pointer' } },
+              ? h('div', { className: 'wugu-meta', style: { marginTop: 2 } }, '—')
+              : workspaces.map((w) => h('label', { key: w.workspaceId, style: { display: 'flex', gap: 6, alignItems: 'center', fontSize: 12.5, marginTop: 4, cursor: s.board.archivedAt !== null ? 'not-allowed' : 'pointer' } },
                   h('input', { type: 'checkbox', disabled: s.board.archivedAt !== null, checked: s.assignedWorkspaceIds.includes(w.workspaceId), onChange: (e: any) => void run(e.target.checked ? 'assignShared' : 'unassignShared', { boardId: s.board.id, workspaceId: w.workspaceId }, T.saved) }),
                   h('span', { title: w.path }, `${w.title}（${w.path}）`))),
           ),
         )),
       ),
-      h('div', { style: styles.section },
-        h('div', { style: { fontWeight: 600, margin: '6px 0' } }, T.workspaces),
-        h('div', { style: { ...styles.fieldLabel, marginBottom: 6 } }, T.connectHint),
+      h('div', { className: 'wugu-manage-section' },
+        h('div', { className: 'wugu-section-title' }, T.workspaces),
+        h('div', { className: 'wugu-field-label', style: { marginBottom: 8 } }, T.connectHint),
         workspaces.map((w) => {
           const isWsDisabled = w.disabled === true || wsDisabled.includes(w.workspaceId)
-          return h('div', { key: w.workspaceId, style: { ...styles.card } },
-            h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
-              h('input', { type: 'checkbox', checked: selectedWs.includes(w.workspaceId), onChange: (e: any) => setSelectedWs((cur) => e.target.checked ? [...cur, w.workspaceId] : cur.filter((x) => x !== w.workspaceId)) }),
+          return h('div', { key: w.workspaceId, className: 'wugu-panel-card' },
+            h('div', { className: 'wugu-row', style: { alignItems: 'flex-start' } },
+              h('input', { type: 'checkbox', style: { marginTop: 3 }, checked: selectedWs.includes(w.workspaceId), onChange: (e: any) => setSelectedWs((cur) => e.target.checked ? [...cur, w.workspaceId] : cur.filter((x) => x !== w.workspaceId)) }),
               h('div', { style: { flex: 1, minWidth: 0 } },
-                h('div', { style: { fontWeight: 600, fontSize: 13 } }, w.title, isWsDisabled ? h('span', { style: { marginLeft: 6, fontSize: 11.5, color: colors.danger, fontWeight: 400 } }, T.workspaceDisabledState) : null),
-                h('div', { style: styles.meta, title: w.path }, `${w.path}`),
-                h('div', { style: styles.meta }, `${w.connected ? T.connected : T.notConnected} · ${T.primaryBoard}: ${w.primaryBoardName ?? '—'}${w.connected ? ` · ${w.memberWorkspaceIds.length} ${T.members}` : ''}`),
+                h('div', { className: 'wugu-form-title' }, w.title, isWsDisabled ? h('span', { style: { marginLeft: 6, fontSize: 11.5, color: 'var(--dsw-alias-state-error-primary)', fontWeight: 400 } }, T.workspaceDisabledState) : null),
+                h('div', { className: 'wugu-meta', style: { marginTop: 1 }, title: w.path }, `${w.path}`),
+                h('div', { className: 'wugu-meta', style: { marginTop: 1 } }, `${w.connected ? T.connected : T.notConnected} · ${T.primaryBoard}: ${w.primaryBoardName ?? '—'}${w.connected ? ` · ${w.memberWorkspaceIds.length} ${T.members}` : ''}`),
               ),
               w.connected && w.memberWorkspaceIds.length > 1
-                ? h('button', { type: 'button', style: { ...styles.btn, ...styles.btnSmall }, onClick: () => {
+                ? h('button', { type: 'button', className: 'wugu-btn wugu-btn-sm', onClick: () => {
                     const confirmFn = (globalThis as { confirm?: (msg?: string) => boolean }).confirm
                     if (!confirmFn || confirmFn(T.disconnectConfirm)) void run('disconnectWorkspace', { workspaceId: w.workspaceId, moveOut: true }, T.disconnectDone)
                   } }, T.disconnect)
                 : null,
             ),
-            h('button', { type: 'button', style: { ...styles.btn, ...styles.btnSmall, marginTop: 6 }, title: isWsDisabled ? T.workspaceDisabledState : undefined, onClick: () => void toggleWsDisable(w.workspaceId, !isWsDisabled) }, isWsDisabled ? `🔓 ${T.enableWorkspace}` : `⏸ ${T.disableWorkspace}`),
+            h('button', { type: 'button', className: cx('wugu-btn wugu-btn-sm', isWsDisabled && 'wugu-btn-danger'), style: { marginTop: 2, alignSelf: 'flex-start' }, title: isWsDisabled ? T.workspaceDisabledState : undefined, onClick: () => void toggleWsDisable(w.workspaceId, !isWsDisabled) }, isWsDisabled ? `🔓 ${T.enableWorkspace}` : `⏸ ${T.disableWorkspace}`),
           )
         }),
-        h('div', { style: { ...styles.row, marginTop: 6 } },
-          h('button', { type: 'button', style: { ...styles.btn, ...styles.btnPrimary }, disabled: selectedWs.length < 2, onClick: async () => { await run('connectWorkspaces', { workspaceIds: selectedWs }, T.connectDone); setSelectedWs([]) } }, `${T.connect}${selectedWs.length > 0 ? ` (${selectedWs.length} ${T.selected})` : ''}`),
+        h('div', { className: 'wugu-row', style: { marginTop: 8 } },
+          h('button', { type: 'button', className: 'wugu-btn wugu-btn-primary', disabled: selectedWs.length < 2, onClick: async () => { await run('connectWorkspaces', { workspaceIds: selectedWs }, T.connectDone); setSelectedWs([]) } }, `${T.connect}${selectedWs.length > 0 ? ` (${selectedWs.length} ${T.selected})` : ''}`),
         ),
       ),
-      h('div', { style: styles.section },
-        h('div', { style: { fontWeight: 600, margin: '6px 0' } }, T.migrations),
-        migrations.length === 0 ? h('div', { style: styles.meta }, T.noMigrations) : migrations.map((m) => h('div', { key: m.id, style: styles.meta }, `${m.kind} · ${m.state}${m.error ? ` · ${T.failed}: ${m.error}` : ''} · #${m.id}`)),
+      h('div', { className: 'wugu-manage-section' },
+        h('div', { className: 'wugu-section-title' }, T.migrations),
+        migrations.length === 0 ? h('div', { className: 'wugu-meta', style: { marginTop: 0 } }, T.noMigrations) : migrations.map((m) => h('div', { key: m.id, className: 'wugu-migration-line' }, `${m.kind} · ${m.state}${m.error ? ` · ${T.failed}: ${m.error}` : ''} · #${m.id}`)),
       ),
     ),
   )
 }
 
 // ── 工具函数 ──
-
-function toggleChipStyle(disabled: boolean): React.CSSProperties {
-  return {
-    display: 'inline-flex', alignItems: 'center', gap: 3, height: 24, padding: '0 9px', borderRadius: 999,
-    fontSize: 11.5, cursor: 'pointer', whiteSpace: 'nowrap', fontWeight: disabled ? 600 : 400,
-    border: `1px solid ${disabled ? 'transparent' : colors.border}`,
-    color: disabled ? '#fff' : colors.secondary,
-    background: disabled ? colors.danger : 'transparent',
-    transition: 'background-color 120ms ease, color 120ms ease, border-color 120ms ease',
-  }
-}
 
 async function insertQuoteText(
   inputActions: PanelDeps['inputActions'] | undefined,

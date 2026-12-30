@@ -389,10 +389,30 @@ export abstract class WuguBoardCore {
     return chain.map((n) => ({ id: n.id, title: n.title, kind: n.kind, status: n.status }))
   }
 
+  /** 可见子树计数：直接子条目数 + 全部后代数（不含自身；跳过已归档节点及其子树）。 */
+  protected computeTreeCounts(root: ItemRowRaw, byId: Map<string, ItemRowRaw>): { direct: number; total: number } {
+    let children = 0
+    let descendants = 0
+    const visit = (row: ItemRowRaw): void => {
+      for (const c of this.childrenOf(row.id, byId)) {
+        if (c.archived_at !== null) continue
+        descendants++
+        visit(c)
+      }
+    }
+    for (const c of this.childrenOf(root.id, byId)) {
+      if (c.archived_at !== null) continue
+      children++
+    }
+    visit(root)
+    return { direct: children, total: descendants }
+  }
+
   /** 行 → 对外视图（path/progress 由调用方传入，或现场计算）。 */
   protected rowToItem(row: ItemRowRaw, byId?: Map<string, ItemRowRaw>, board?: BoardRowRaw): Item {
     const map = byId ?? new Map<string, ItemRowRaw>([[row.id, row]])
     const progress = this.computeProgress(row, map)
+    const tree = this.computeTreeCounts(row, map)
     return {
       id: row.id,
       boardId: row.board_id,
@@ -428,6 +448,7 @@ export abstract class WuguBoardCore {
         visibility: row.fv_visibility,
       },
       progress,
+      tree,
     }
   }
 

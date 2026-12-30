@@ -155,6 +155,11 @@ export const zh = {
   historyFilterField: '字段',
   deleteShow: '确认删除',
   nodes: '个节点',
+  childCount: '子条目',
+  descendantCount: '全部后代',
+  more: '更多',
+  actions: '操作',
+  themeCount: '主题',
 } as const
 
 export type MessageKey = keyof typeof zh
@@ -312,4 +317,9 @@ export const en: Record<MessageKey, string> = {
   historyFilterField: 'Field',
   deleteShow: 'Confirm delete',
   nodes: 'nodes',
+  childCount: 'children',
+  descendantCount: 'total descendants',
+  more: 'More',
+  actions: 'Actions',
+  themeCount: 'themes',
 }

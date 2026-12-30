@@ -1,6 +1,6 @@
 {
   "name": "dsh-wugu-board",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "private": true,
   "description": "wugu-board：DSH 会话间共享看板插件（主题-多级子条目树；右侧栏 UI + 手工引用 + 关键词懒注入；双 SQLite 存储：项目库 + 全局库）",
   "type": "module",

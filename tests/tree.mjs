@@ -49,6 +49,11 @@ try {
     deepId = deep.id
     assert.equal(deep.depth, 2); assert.equal(deep.rootId, theme.id)
     assert.deepEqual(svc.getNode('ws-a', theme.id).progress, { total: 3, done: 0, pending: 3, doing: 1 })
+    // 树结构计数：主题 3 个直接子条目 + 4 个全部后代；任务 1 个直接子条目 + 1 个后代；无子条目为 0
+    assert.deepEqual(svc.getNode('ws-a', theme.id).tree, { direct: 3, total: 4 })
+    assert.deepEqual(svc.getNode('ws-a', taskAId).tree, { direct: 1, total: 1 })
+    assert.deepEqual(svc.getNode('ws-a', infoId).tree, { direct: 0, total: 0 })
+    assert.deepEqual(svc.listChildren('ws-a', theme.id).children.find((c) => c.id === taskAId).tree, { direct: 1, total: 1 })
     assert.throws(() => svc.addNode('ws-a', { parentId: theme.id, kind: 'info', title: 'x', status: 'todo' }, A), /没有任务状态/)
     const shared = svc.createSharedBoard('共享')
     svc.attachShared(shared.id, 'ws-a')

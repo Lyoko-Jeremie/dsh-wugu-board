@@ -7,6 +7,9 @@ export type TaskStatus = 'todo' | 'doing' | 'done'
 
 export interface ProgressInfo { total: number; done: number; pending: number; doing: number }
 
+/** 树结构计数（实时派生）：children = 直接子条目数；descendants = 全部可见后代数。 */
+export interface TreeCounts { direct: number; total: number }
+
 export interface PathNode { id: string; title: string; kind: ItemKind; status: string | null }
 
 export interface FieldVersions { content: number; meta: number; status: number; pinned: number; place: number; visibility: number }
@@ -55,6 +58,7 @@ export interface Item {
   version: number
   fieldVersions: FieldVersions
   progress: ProgressInfo
+  tree: TreeCounts
   boardName?: string
   boardKind?: 'primary' | 'shared'
 }

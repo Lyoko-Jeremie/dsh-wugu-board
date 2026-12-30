@@ -9,12 +9,23 @@
 import * as React from 'react'
 import { BoardPanel } from './client/BoardPanel.js'
 import { HeaderAction } from './client/HeaderAction.js'
+import { BOARD_CSS } from './client/BoardCss.js'
 import { TAB_ID, TAB_KIND } from './client/types.js'
 
 export const name = 'dsh-wugu-board'
 export const inject = ['slots', 'sidebarRight', 'sidebarRightTabs', 'sessions', 'workspaces']
 
 export function apply(ctx: any): void {
+  // 0) 看板样式表：一次性注入 <style data-wugu-board-css>（先清旧代，热重载不堆叠；自报 data-plugin 防被宿主误清）
+  try {
+    for (const stale of Array.from(document.querySelectorAll('style[data-wugu-board-css]'))) stale.remove()
+    const style = document.createElement('style')
+    style.dataset.wuguBoardCss = 'true'
+    style.dataset.plugin = 'dsh-wugu-board'
+    style.textContent = BOARD_CSS
+    document.head.appendChild(style)
+  } catch { /* 非浏览器环境（测试/SSR）忽略 */ }
+
   // 1) 侧栏标签类型
   ctx.effect(() => ctx.sidebarRightTabs.register({
     id: TAB_ID,

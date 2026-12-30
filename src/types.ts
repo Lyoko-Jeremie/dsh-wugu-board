@@ -50,6 +50,14 @@ export interface FieldVersions {
   visibility: number
 }
 
+/** 树计数（由可见子树实时派生，不落库）。 */
+export interface TreeCounts {
+  /** 直接子条目数（自身未归档的可见子节点） */
+  direct: number
+  /** 全部后代数（不含自身，仅可见节点） */
+  total: number
+}
+
 export interface PathNode {
   id: string
   title: string
@@ -94,6 +102,8 @@ export interface Item {
   fieldVersions: FieldVersions
   /** 子树任务进度（实时派生） */
   progress: ProgressInfo
+  /** 树结构计数（实时派生）：每条节点行都显示「N 子条目」 */
+  tree: TreeCounts
 }
 
 /** 精简节点视图（懒注入/子条目列表用，计算量小的场景可补充） */
