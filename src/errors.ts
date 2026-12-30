@@ -10,6 +10,7 @@ export type ErrorCode =
   | 'not-connected'
   | 'cannot-manage'
   | 'not-supported'
+  | 'cycle'
   | 'internal'
 
 export class WuguError extends Error {

@@ -1,36 +1,76 @@
 /**
- * 数据库打开与 schema 初始化（方案 3.2）。
- * 两库共用同一 items/outbox 结构；项目库只有 items、outbox、meta；
+ * 数据库打开与 schema 初始化（v0.5 / schema_version = 2）。
+ * 两库共用 items/history_log/outbox/meta；项目库只有这些表；
  * 全局库额外有 boards、workspace_boards、workspaces、events、delivered、
  * session_notice_cursors、migrations。
  */
 import { DatabaseSync } from 'node:sqlite'
-import { mkdirSync, writeFileSync, existsSync, readFileSync, statSync, renameSync } from 'node:fs'
+import { mkdirSync, writeFileSync, existsSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
-export const SCHEMA_VERSION = 1
+export const SCHEMA_VERSION = 2
 
+/** 节点表：树模型（主题 = parent_id IS NULL 的根节点）。 */
 export const ITEMS_DDL = `
 CREATE TABLE IF NOT EXISTS items (
-  id                 TEXT PRIMARY KEY,
-  board_id           TEXT NOT NULL,
-  category           TEXT NOT NULL CHECK (category IN ('work','issue','decision')),
-  status             TEXT NOT NULL,
-  title              TEXT NOT NULL,
-  body               TEXT NOT NULL DEFAULT '',
-  tags               TEXT NOT NULL DEFAULT '[]',
-  pinned_at          INTEGER,
-  created_workspace  TEXT,
-  created_session    TEXT,
-  created_by         TEXT NOT NULL,
-  refs               TEXT NOT NULL DEFAULT '{}',
-  archived_at        INTEGER,
-  created_at         INTEGER NOT NULL,
-  updated_at         INTEGER NOT NULL,
-  version            INTEGER NOT NULL DEFAULT 1
+  id                TEXT PRIMARY KEY,
+  board_id          TEXT NOT NULL,
+  parent_id         TEXT,
+  root_id           TEXT NOT NULL,
+  kind              TEXT NOT NULL CHECK (kind IN ('info','task')),
+  title             TEXT NOT NULL,
+  body              TEXT NOT NULL DEFAULT '',
+  tags              TEXT NOT NULL DEFAULT '[]',
+  status            TEXT,
+  pinned_at         INTEGER,
+  sort_order        INTEGER NOT NULL DEFAULT 0,
+  created_workspace TEXT,
+  created_session   TEXT,
+  created_by        TEXT NOT NULL,
+  updated_workspace TEXT,
+  updated_session   TEXT,
+  refs              TEXT NOT NULL DEFAULT '{}',
+  archived_at       INTEGER,
+  archived_by       TEXT,
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL,
+  version           INTEGER NOT NULL DEFAULT 1,
+  fv_content        INTEGER NOT NULL DEFAULT 1,
+  fv_meta           INTEGER NOT NULL DEFAULT 1,
+  fv_status         INTEGER NOT NULL DEFAULT 1,
+  fv_pinned         INTEGER NOT NULL DEFAULT 1,
+  fv_place          INTEGER NOT NULL DEFAULT 1,
+  fv_visibility     INTEGER NOT NULL DEFAULT 1,
+  CHECK ( (parent_id IS NULL AND root_id = id) OR (parent_id IS NOT NULL AND root_id <> id) ),
+  CHECK ( (kind = 'task' AND status IN ('todo','doing','done')) OR (kind = 'info' AND status IS NULL) ),
+  CHECK ( parent_id IS NULL OR parent_id <> id )
 );
-CREATE INDEX IF NOT EXISTS items_board ON items(board_id, archived_at, pinned_at, category, status);
+CREATE INDEX IF NOT EXISTS items_board ON items(board_id, parent_id, archived_at, pinned_at, sort_order);
+CREATE INDEX IF NOT EXISTS items_root  ON items(root_id, archived_at, kind, status);
 CREATE INDEX IF NOT EXISTS items_source ON items(created_workspace, created_session);
+CREATE INDEX IF NOT EXISTS items_parent ON items(parent_id, archived_at, sort_order);
+`
+
+/** 操作历史（全局与项目库同构；记录所有操作，供人/AI 分页查看）。 */
+export const HISTORY_DDL = `
+CREATE TABLE IF NOT EXISTS history_log (
+  id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  board_id  TEXT NOT NULL,
+  item_id   TEXT NOT NULL,
+  root_id   TEXT,
+  op        TEXT NOT NULL,
+  field     TEXT,
+  old_value TEXT,
+  new_value TEXT,
+  by        TEXT NOT NULL,
+  workspace TEXT,
+  session   TEXT,
+  note      TEXT,
+  at        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS history_log_item ON history_log(item_id, id);
+CREATE INDEX IF NOT EXISTS history_log_board ON history_log(board_id, id);
+CREATE INDEX IF NOT EXISTS history_log_op ON history_log(op, id);
 `
 
 export const OUTBOX_DDL = `
@@ -48,6 +88,11 @@ CREATE TABLE IF NOT EXISTS outbox (
   forwarded_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+`
+
+/** 历史记录 outbox 转发到全局 history_log 的幂等去重表（全局库）。 */
+export const HISTORY_RELAY_DDL = `
+CREATE TABLE IF NOT EXISTS history_relay_keys (key TEXT PRIMARY KEY, forwarded_at INTEGER NOT NULL);
 `
 
 export const GLOBAL_DDL = `
@@ -136,16 +181,21 @@ export function openDatabase(file: string, kind: 'global' | 'project'): Database
     db.exec('PRAGMA synchronous = NORMAL')
     if (kind === 'global') {
       db.exec(ITEMS_DDL)
+      db.exec(HISTORY_DDL)
       db.exec(OUTBOX_DDL)
       db.exec(GLOBAL_DDL)
+      db.exec(HISTORY_RELAY_DDL)
     } else {
       db.exec(ITEMS_DDL)
+      db.exec(HISTORY_DDL)
       db.exec(OUTBOX_DDL)
     }
-    // schema_version：单调递增；首版只有 1。
+    // schema_version：v0.5 直接以 v2 新建（用户确认当前无数据，不做 v1→v2 迁移）
     const row = db.prepare(`SELECT value FROM meta WHERE key = 'schema_version'`).get() as { value?: string } | undefined
     if (row === undefined) {
       db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)`).run(String(SCHEMA_VERSION))
+    } else if (row.value !== String(SCHEMA_VERSION)) {
+      throw new Error(`wugu-board: 数据库 schema_version=${row.value} 与当前需要的 ${SCHEMA_VERSION} 不匹配（v0.5 不迁移旧版 v1 数据，请换用新库路径或清理旧库）`)
     }
   } catch (e) {
     try { db.close() } catch { /* ignore */ }
@@ -156,8 +206,7 @@ export function openDatabase(file: string, kind: 'global' | 'project'): Database
 
 /**
  * `.gitignore` 只写在项目看板目录 `.dsh-wugu-board/` 内（用户决定，不改项目根目录的）。
- * 忽略 `*.sqlite*`（含 WAL/SHM），并把目录本身 `.gitignore` 加入忽略？
- * 不：根目录 .gitignore 保持不动，所以目录内文件仍会被 git 看到；这里只忽略数据库文件。
+ * 忽略 `*.sqlite*`（含 WAL/SHM）。
  */
 const GITIGNORE_CONTENT = '# wugu-board 本地看板数据库（不入 git）\n*.sqlite*\n'
 function ensureProjectGitignore(dir: string): void {
@@ -197,8 +246,6 @@ export function getMeta(db: DatabaseSync, key: string): string | null {
 export function setMeta(db: DatabaseSync, key: string, value: string): void {
   db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)`).run(key, value)
 }
-
-/** 生成随机事件幂等键（outbox 用）。 */
 
 /** 与事务内写入 outbox 共用的类型定义。 */
 export interface OutboxRowInput {

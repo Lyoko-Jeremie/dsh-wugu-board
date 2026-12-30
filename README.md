@@ -1,50 +1,58 @@
 # dsh-wugu-board
 
-> DeepSeek Harness（DSH）的跨会话 / 跨工作区共享看板插件。**v0.1 已实现（Host + Web 客户端 + 测试）；headless 真实启动已验证插件加载（guide + 5 个 wugu_* 工具出现在会话），Web UI 与在线工具调用待重启 DSH web 后验证。**
+> DeepSeek Harness（DSH）的跨会话 / 跨工作区共享看板插件。**v0.5 已实现（主题-多级子条目树：Host 双库 + Web 客户端 + 测试）；Web UI 与在线工具调用待重启 DSH web 后验证。**
 
 会话彼此是孤岛：在一个会话里谈过的进展、定下的决议、发现的问题、读过的项目背景，另一个会话不知道，只能重新读取或再问一遍。dsh-wugu-board 把这些值得共享的信息放进持久化看板，让同一工作区、以及跨工作区（连接看板或共享板）的会话共享同一份信息：看板 UI 在会话右侧栏，AI 通过 `wugu_*` 工具读写，**看板信息默认不进入会话上下文**，只在被用户手工引用、或关键词命中当前消息（懒注入）时加入。
 
 ## 设计方案
 
-完整方案见 [docs/设计方案.md](docs/设计方案.md)（v0.4 草案）。存储已定为**双 SQLite**（项目工作区内 SQLite + 全局 SQLite，不使用 md）；历史 md 方案讨论留档于 [docs/存储位置与MD方案讨论.md](docs/存储位置与MD方案讨论.md)（已决议不采用）。
+- 当前版本设计：[docs/主题与子条目架构设计.md](docs/主题与子条目架构设计.md)（**v0.5，主题-多级子条目模型**，已按用户确认 C1–C22 定稿）。
+- 历史基线：[docs/设计方案.md](docs/设计方案.md)（v0.4：双库、板模型、注入与 UI 基线；v0.1–v0.4 管的是平铺条目）。
+- 存储已定为**双 SQLite**（项目工作区内 SQLite + 全局 SQLite，不使用 md）；历史 md 方案讨论留档于 [docs/存储位置与MD方案讨论.md](docs/存储位置与MD方案讨论.md)（已决议不采用）。
 
-### 要点速览
+### 要点速览（v0.5）
 
-- **定位**：会话间的共享信息板（进行中的工作 / 接下来要做的工作 / 发现但未解决的问题 / 已定决议），**不是任务认领或派发工具**——没有负责人、认领、软锁。
+- **定位**：会话间的共享信息板 + 任务进度追踪（主题-多级子条目），**不是任务认领或派发工具**——没有负责人、认领、软锁。
+- **树模型**：
+  - 每个条目是一个节点：`parentId=null` 是**主题（根）**，其余是**子条目**（可任意多级，不设层数上限）；同一看板内构成森林。
+  - 任意一级子条目（含主题）可以是 **信息条目（`info`）** 或 **任务条目（`task`）**。任务状态 `todo → doing → done`，任意互切、**不级联**；信息条目没有状态。新子条目放在同级末尾。
+  - 主题/父节点显示**子树进度**（自身+全部可见后代任务）；色彩标志：琥珀黄=子树还有未完成任务，绿=有任务且全部完成，无任务不显示。
+  - **并发友好**：更新按字段分组（content/meta/status/pinned/place/visibility）做字段级版本校验，不同会话可并行改同一节点的不同字段；`append` 追加正文不丢内容；整行 `version` 仍做乐观锁；冲突返回 `latest` 与 `conflicts`。
+  - **移动**：仅限同板；可换父、改同级顺序；根不能换父，子条目不能移到顶层，不能移入自身或后代（无环）；选中已置顶节点时它在兄弟中仍排最前。
+  - **置顶相对父条目**：置顶的根排在主题列表之前；置顶的子条目排在其父的直接子条目最前；置顶条目统一显示在右侧栏顶部区。
+  - **归档/恢复**：归档只写自身 `archived_at`，其后代被折叠（不可见、不可写）；恢复祖先时，曾被单独归档的后代保持归档；祖先归档期间恢复子节点报错。
+  - **物理删除**：仅用户 UI 二次确认（`deletionPreview` 列出将删的全部节点）后执行，不可恢复；指向已删除节点的引用只显示「已删除」。
+  - **变更历史 `history_log`**：记录添加/更新/状态/置顶/移动/归档/恢复/删除等所有操作，人工与 AI 都可翻页查询（`wugu_history` / UI 的 🕘 历史）。
 - **存储（已定：双 SQLite，不使用 md）**：
-  - **项目库**（每个工作区一份）：`<cwd>/.dsh-wugu-board/board.sqlite`，存本工作区未连接时 primary 主看板的条目；`.gitignore` 只写在该目录内（`*.sqlite*`），不改写项目根目录的 `.gitignore`。
-  - **全局库**（一个）：`$DSH_HOME/storages/wugu-board/global.sqlite`，存板注册/路由、shared 共享板与连接共板的条目、关系（workspaces / workspace_boards）、运行态（events、delivered、置顶游标、migrations）。
-  - 每个条目只在一个库（按 `boards.location` 路由）；连接/断开/单成员回归是跨库迁移，用全局 `migrations` 日志幂等恢复；项目库写条目同时写 `outbox`，relay 到全局 `events`。两库都 `node:sqlite` + WAL + `busy_timeout`。
+  - **项目库**（每个工作区一份）：`<cwd>/.dsh-wugu-board/board.sqlite`，存本工作区未连接时 primary 主看板的节点；`.gitignore` 只写在该目录内（`*.sqlite*`），不改写项目根目录的 `.gitignore`。
+  - **全局库**（一个）：`$DSH_HOME/storages/wugu-board/global.sqlite`，存板注册/路由、shared 共享板与连接共板的节点、关系（workspaces / workspace_boards）、运行态（events、delivered、置顶游标、migrations、history_log）。
+  - 每个节点只在一个库（按 `boards.location` 路由）；连接/断开/单成员回归是跨库迁移，用全局 `migrations` 日志幂等恢复；项目库写节点同时写 `outbox`，relay 到全局 `events` / `history_log`。两库都 `node:sqlite` + WAL + `busy_timeout`。schema v2（`meta.schema_version=2`；v1 库不自动迁移）。
 - **板模型**：
   - 每个 DSH 工作区懒创建一块**主看板（primary）**，是会话工具的默认读写目标；
-  - 用户手动创建**共享板（shared）**，并手动指定哪些工作区使用它（一个工作区可指定多块，一块共享板可指定给多个工作区），未指定前对该工作区不可见；
-  - 用户手动把多个工作区的**看板连接**在一起：合并条目、来源标签保留，作为一块看板共享数据；断开时默认把 `created_workspace = 该工作区` 的条目迁回新主看板，其余留原共板（已确认）。
-  - 板结构管理（建板、指定、连接/断开、归档）只由用户在 UI 操作，模型只能读写当前工作区可用板里的条目。
-- **条目**：`category` 为 `work`（`todo` 接下来要做 / `doing` 正在进行 / `done`）、`issue`（`open` → `resolved`）、`decision`（`decided` → `superseded`）；`id` 形如 `KB-a1b2`；支持 `tags` 关键词、**置顶**、归档/恢复、来源工作区/会话；无认领字段。
-- **置顶**：置顶条目固定显示在右侧栏面板顶部，用于提示重要决议与一键快速引用；置顶条目**不自动注入**正文，仅在懒注入命中时加权。**置顶条目新增/变更时**（用户确认），向当前工作区可用板内（含共享板/连接组）的活跃会话下一轮注入一条极短的“置顶有更新”提示（只有数量和 id、无正文）；每会话游标去重、新会话不补历史、取消置顶/归档不提示、不唤醒空闲会话。
-- **省 token（核心）**：
-  - 静态 `wugu-board:guide` 放 system prompt（恒定文本，不破坏 KV 缓存）；不列板名/条目；
-  - **没有**首轮/压缩后的看板全量快照，不把板列表/置顶条目列表/统计注入会话；唯一例外是 4.4 的置顶变更极短提示（不含正文）；
-  - **手工引用**：右侧栏条目的“引用”按钮把 `[看板 #KB-a1b2] 标题` 插入当前会话输入框草稿；发送后该轮注入该条目详情（上限可配）；
-  - **懒注入**：对齐 meow-memory——首轮不命中、从第二条真实用户消息起按 `tags`/标题做关键词命中，top-K（默认 2）注入精简摘要，按会话去重，压缩后清空去重；归档/终态/子代理不参与；未引用且未命中的看板信息不加入会话。
-- **工具（5 个）**：`wugu_boards`（列当前工作区可用板）、`wugu_read`、`wugu_add`、`wugu_update`（含置顶切换）、`wugu_archive`（归档/恢复条目）。
-- **UI**：仅右侧栏。会话头部右上角“更多操作”按钮左侧注册看板按钮（`conversation.session.header.utilities`）；点击用 `ctx.sidebarRight.openTab(...)` 打开右侧栏“看板”标签（`sidebar.right.pane.tab` + `.title`）；面板按当前会话所属工作区切换主看板/已指定共享板，含置顶区、分组列表、新建/编辑/详情/引用/归档，以及“管理”视图（共享板创建与工作区指定、工作区看板连接/断开）。无左侧栏入口、无 composer dock。
-- **暂时禁用**：右侧栏看板面板顶部有两个开关——「⏸ 暂时禁用当前工作区」与「⏸ 暂时禁用当前对话」。禁用只影响**是否把看板加入会话上下文**（懒注入、置顶变更提示、手工引用解析全部停止；面板仍可浏览与管理，工具调用会返回禁用提示）；数据不删除，可随时恢复。禁用状态存全局库 `meta`（跨进程、重启后有效）；工作区级禁用覆盖该工作区全部会话（优先于会话级），会话级只影响当前对话；恢复后清空该会话去重与置顶游标，不补发禁用期间的提示。
-- **与 meow-memory 的关系**：互补独立——meow-memory 存长期记忆（按工作区、项目内，实际也是 SQLite），dsh-wugu-board 存会话间共享的工作信息（项目库 + 全局库、跨工作区）；数据与工具前缀（`wugu_*` vs `memory_*`）独立。
+  - 用户手动创建**共享板（shared）**，并手动指定哪些工作区使用它，未指定前对该工作区不可见；
+  - 用户手动把多个工作区的**看板连接**在一起：合并节点、来源保留，作为一块看板共享数据；断开时默认把 `created_workspace = 该工作区` 的节点迁回新主看板，其余留原共板；
+  - 板结构管理（建板、指定、连接/断开、归档）与物理删除只由用户在 UI 操作，模型只能读写当前工作区可用板里的节点。
+- **注入（省 token）**：
+  - 静态 `wugu-board:guide` 放 system prompt（恒定文本）；没有全量快照、不列板列表/统计。
+  - **手工引用** `[看板 #KB-xxxxxx]`：注入该节点详情（类型/状态、路径、标签、版本、子树进度、正文）或主题详情（标题/路径/条目数/正文）；整板引用给可见置顶摘要。
+  - **懒注入**：从第二条真实用户消息起按 `tags`/标题/正文关键词命中，每个主题至多一条；命中主题给类型、条目数、进度与正文（≤`maxChars`，默认 200），命中子条目给路径与正文；按会话去重、压缩后清空；禁用或 subagent 跳过。
+  - **置顶变更提示**：置顶条目新增/内容变更/其置顶子树内后代变更时，在受影响会话下一轮注入极短提示（只有 id，无正文）；每会话游标去重、新会话不补历史、取消置顶/归档不提示。
+- **工具（10 个）**：`wugu_boards`、`wugu_read`、`wugu_children`（分页列出直接子条目）、`wugu_add`、`wugu_update`、`wugu_status`、`wugu_pin`、`wugu_move`、`wugu_archive`、`wugu_history`。
+- **UI**：仅右侧栏。会话头部右上角“更多操作”按钮左侧注册看板按钮；打开右侧栏“看板”标签。面板为树视图：主题根 → 逐级子条目（可折叠/展开、分页加载子条目），内联 `＋子条目`、状态下拉切换、置顶、移动、归档/恢复、删除（二次确认）、🕘 历史分页、编辑（全文/追加）、引用；顶部保留板切换、置顶区、管理入口（共享板/工作区连接/迁移记录）。**暂时禁用**两个紧凑开关：「工作区」「对话」（禁用后红底白字显示「恢复工作区」「恢复对话」，提示“数据保留，暂不注入。”）。
 - **命名**：项目名 `wugu-board`；项目文件夹名与插件名 `dsh-wugu-board`；工具 `wugu_*`；guide section `wugu-board:guide`。
 
 ## 状态
 
-- [x] 设计方案 v0.2（已按反馈修订：去认领、手动共享板指定、看板连接、置顶、右侧栏、手工引用+懒注入）
-- [x] v0.3：用户确认三项决定（断开默认按来源迁回；置顶不自动注入但变更时极短提示；板结构管理仅用户 UI）并写入方案
-- [x] v0.4：用户确定存储为**项目工作区内 SQLite + 全局 SQLite（不使用 md）**，项目命名 `wugu-board`、文件夹/插件名 `dsh-wugu-board`；双库架构写入方案第 3 节
-- [x] v0.1 实现：Host（双库/服务/迁移/relay/5 工具/guide/引用+懒注入+置顶提示/HTTP API）+ Web 客户端（右侧栏面板、管理视图、头部按钮）+ 本地 4 套测试全过
-- [x] 用 headless profile 真实 boot 验证：插件成功加载，会话系统提示含 `wugu-board:guide`，工具清单出现全部 5 个 `wugu_*` 工具（无报错）
-- [ ] 重启当前 DSH web 进程后在浏览器验证右侧栏 UI 与在线工具调用（当前运行进程启动早于插件安装，且无 HMR，不会自动加载新 bundle）
+- [x] 设计方案 v0.2–v0.4（去认领、手动共享板指定、看板连接、置顶、右侧栏、手工引用+懒注入、双 SQLite）
+- [x] v0.1 实现：Host（双库/服务/迁移/relay/5 工具/guide/引用+懒注入+置顶提示/HTTP API）+ Web 客户端（右侧栏面板、管理视图、头部按钮）；暂时禁用开关
+- [x] headless profile 真实 boot 验证：插件加载，系统提示含 `wugu-board:guide`
+- [x] v0.5 设计（主题-多级子条目）定稿：C1–C22 已确认
+- [x] v0.5 实现：schema v2 树模型（`nodes.ts` WuguBoardCore）+ 10 工具 + 新注入 + 树视图 UI；本地测试 `run 9/9`、`inject 10/10`、`tools 5/5`、`tools-register`、`tree 17/17` 全过（`npm test`）
+- [ ] 重启当前 DSH web 进程后在浏览器验证右侧栏 UI 与在线工具调用（当前运行进程启动早于插件安装且无 HMR；global.sqlite 为 schema v1，需清理后由插件重建 v2）
 
 ## 安装与配置
 
 - 插件以本地 bundle 方式接入 profile：在 profile 的 `package.json` 的 `dsh.profile.bundles` 与 `dependencies` 中各加入 `dsh-wugu-board`（`link:` 指向本目录），并在 `node_modules` 建同名目录联接（Junction）。
 - 接入后**需要重启 DSH**（profile 的 bundle 层在启动时合成，加入新插件后不会自动热生效）。
-- 可选配置项见 `docs/设计方案.md` 6.5 节：`projectDirName`、`globalDbPath`、`lazyInject.*`、`pinnedNotices.*`、`quote.*`、`refresh.*`、`boards.maxPinned`。
-- 开发：`npm test`（依次构建并跑 `tests/run.mjs`、`tests/inject.mjs`、`tests/tools.mjs`、`tests/tools-register.mjs`）。
+- 配置项见 `docs/主题与子条目架构设计.md` §4/§6：`projectDirName`、`globalDbPath`、`lazyInject.*`、`pinnedNotices.*`、`quote.*`、`refresh.*`、`boards.maxPinned`。
+- 开发：`npm test`（依次构建并跑 `tests/run.mjs`、`tests/inject.mjs`、`tests/tools.mjs`、`tests/tools-register.mjs`、`tests/tree.mjs`）。

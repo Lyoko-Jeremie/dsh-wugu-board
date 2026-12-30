@@ -18,7 +18,7 @@ const exec = { agent: { session: { header: { id: 's-tool', cwd: wsA.path, origin
 const run = async (name, a) => { const t = tools.get(name); assert.ok(t, name); return t.execute(a, exec) }
 let failed = 0
 const check = async (name, fn) => { try { await fn(); console.log('✓', name) } catch (e) { failed++; console.log('✗', name, e.message) } }
-await check('注册 5 个工具', () => { assert.deepEqual([...tools.keys()].sort(), ['wugu_add','wugu_archive','wugu_boards','wugu_read','wugu_update']) })
+await check('注册 10 个工具', () => { assert.deepEqual([...tools.keys()].sort(), ['wugu_add','wugu_archive','wugu_boards','wugu_children','wugu_history','wugu_move','wugu_pin','wugu_read','wugu_status','wugu_update']) })
 let id
 await check('wugu_boards 列出主看板', async () => { const out = await run('wugu_boards', {}); assert.ok(out.includes('主看板')) })
 await check('wugu_add 新增', async () => { const out = await run('wugu_add', { category: 'work', title: '工具新增', body: '正文工具', tags: ['tool'] }); assert.ok(out.includes('已新增')); id = /#(KB-[0-9a-z]{6})/.exec(out)[1] })

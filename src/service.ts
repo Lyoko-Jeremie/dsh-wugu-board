@@ -1,103 +1,28 @@
 /**
- * WuguBoardService：wugu-board 唯一业务实现（方案第 3、4、5 节）。
- *
- * - 条目读写（工具与 UI 共用）：add/get/list/update/archive
- * - 板结构管理（仅 UI/管理入口）：共享板新建/指定/取消/指定/重命名/归档/恢复、
- *   工作区连接/断开（连接共板与单成员回归经 migrations 日志幂等迁移）
- * - 查询：可用板、增量刷新、置顶变更游标、懒注入打分
- *
- * 所有对 SQLite 的访问都经 DatabaseRouter 路由；每个条目只存在于一个库。
+ * WuguBoardService：wugu-board 业务实现入口（v0.5 树模型）。
+ * 节点/树/历史/并发逻辑在基类 WuguBoardCore（./nodes.ts）；本类负责板与关系、
+ * 工作区连接/断开迁移、事件/游标/懒注入/引用/置顶提示查询与暂时禁用。
  */
 import type { DatabaseSync } from 'node:sqlite'
 import { existsSync, mkdirSync, realpathSync } from 'node:fs'
 import { join, resolve, isAbsolute } from 'node:path'
 import { createHash } from 'node:crypto'
 import {
-  CATEGORY_STATUSES,
-  isTerminal,
   type Board,
-  type Category,
   type EventRow,
+  type HistoryRow,
   type Item,
+  type PathNode,
   type SharedBoardView,
   type WuguConfig,
   type WorkspaceInfo,
 } from './types.js'
+import { WuguBoardCore, parseJsonArray, parseJsonObject, normalizeTitle, type HostWorkspace, type HostBridge, type BoardRowRaw, type ItemRowRaw } from './nodes.js'
 import { WuguError } from './errors.js'
-import { newBoardId, newEventKey, newItemId, newMigrationId } from './ids.js'
+import { newBoardId, newEventKey, newMigrationId } from './ids.js'
 import { getMeta, insertOutbox, setMeta, tx } from './db.js'
 import { relayAll } from './relay.js'
 import type { DatabaseRouter } from './router.js'
-
-export interface HostWorkspace {
-  workspaceId: string
-  path: string
-  title: string
-  /** 该工作区的会话 id 列表（可选；用于按会话反查工作区） */
-  sessionIds?: string[]
-}
-
-export interface HostBridge {
-  /** 列出宿主登记的工作区（workspaceRegistry.list()）。拿不到时返回空数组。 */
-  listWorkspaces(): HostWorkspace[]
-  /** 宿主为 default 写入的回调（可选）：当写入时给出 webhook 通知 */
-  onChanged?: (info: { boardId: string | null; seq: number; kind: string }) => void
-}
-
-export interface ItemPayload {
-  id: string
-  boardId: string
-  category: Category
-  status: string
-  title: string
-  body: string
-  tags: string[]
-  pinnedAt: number | null
-  createdWorkspace: string | null
-  createdSession: string | null
-  createdBy: string
-  refs: Record<string, unknown>
-  archivedAt: number | null
-  createdAt: number
-  updatedAt: number
-  version: number
-  boardName?: string
-  boardKind?: 'primary' | 'shared'
-}
-
-interface BoardRowRaw {
-  id: string
-  kind: 'primary' | 'shared'
-  name: string
-  location: 'project' | 'global'
-  project_path: string | null
-  workspace_id: string | null
-  merged_into: string | null
-  archived_at: number | null
-  created_by: string
-  created_at: number
-  updated_at: number
-  version: number
-}
-
-interface ItemRowRaw {
-  id: string
-  board_id: string
-  category: Category
-  status: string
-  title: string
-  body: string
-  tags: string
-  pinned_at: number | null
-  created_workspace: string | null
-  created_session: string | null
-  created_by: string
-  refs: string
-  archived_at: number | null
-  created_at: number
-  updated_at: number
-  version: number
-}
 
 interface MigrationPayload {
   kind: 'connect' | 'disconnect' | 'rebalance'
@@ -107,23 +32,14 @@ interface MigrationPayload {
   moveOut?: boolean
 }
 
-const MAX_TITLE = 200
-const MAX_BODY = 100_000
-const MAX_TAGS = 32
-const MAX_TAG_LEN = 40
-
-export class WuguBoardService {
-  readonly globalDb: DatabaseSync
-  private readonly cfg: WuguConfig
+export class WuguBoardService extends WuguBoardCore {
   constructor(
-    readonly router: DatabaseRouter,
-    readonly cfgRef: WuguConfig,
-    private readonly host: HostBridge,
+    router: DatabaseRouter,
+    cfgRef: WuguConfig,
+    host: HostBridge,
   ) {
-    this.globalDb = router.globalDb
-    this.cfg = cfgRef
+    super(router, cfgRef, host)
   }
-
   // ════════════════════════════════ 暂时禁用（工作区级 / 会话级） ════════════════════════════════
   //
   // 只影响「是否把看板加入会话上下文」：禁用后不自动注入（懒注入、置顶变更提示）
@@ -284,16 +200,16 @@ export class WuguBoardService {
   private boardStats(row: BoardRowRaw): Board['stats'] {
     const db = this.itemDbFor(row)
     if (db === null) return { active: 0, pinned: 0, archived: 0, terminal: 0 }
-    const rows = db.prepare(`SELECT status, pinned_at, archived_at, category FROM items WHERE board_id = ?`).all(row.id) as unknown as Array<{
-      status: string
+    const rows = db.prepare(`SELECT status, pinned_at, archived_at, kind FROM items WHERE board_id = ?`).all(row.id) as unknown as Array<{
+      status: string | null
       pinned_at: number | null
       archived_at: number | null
-      category: string
+      kind: string
     }>
     let active = 0, pinned = 0, archived = 0, terminal = 0
     for (const r of rows) {
       if (r.archived_at !== null) { archived++; continue }
-      if (isTerminal(r.category, r.status)) { terminal++; continue }
+      if (r.kind === 'task' && r.status === 'done') { terminal++; continue }
       active++
       if (r.pinned_at !== null) pinned++
     }
@@ -301,22 +217,13 @@ export class WuguBoardService {
   }
 
   /** 读条目所在的库（project 板只读打开，不建空库）。 */
-  private itemDbFor(row: BoardRowRaw): DatabaseSync | null {
+  itemDbFor(row: BoardRowRaw): DatabaseSync | null {
     if (row.location === 'global') return this.globalDb
     if (!row.project_path) return null
     return this.router.projectDb(row.project_path, false)
   }
 
-  /** 路由条目的库连接：先判断 id 在哪个库（项目库与全局库可能有相同 board_id 的历史残留）。 */
-  private itemDbByRow(row: ItemRowRaw, preferred: BoardRowRaw): DatabaseSync {
-    if (preferred.location === 'global') return this.globalDb
-    const inPreferred = preferred.project_path ? this.router.projectDb(preferred.project_path, false) : null
-    if (inPreferred && inPreferred.prepare(`SELECT 1 AS x FROM items WHERE id = ? AND board_id = ?`).get(row.id, row.board_id)) return inPreferred
-    if (this.globalDb.prepare(`SELECT 1 AS x FROM items WHERE id = ?`).get(row.id)) return this.globalDb
-    return inPreferred ?? this.globalDb
-  }
-
-  private itemDbForWrite(row: BoardRowRaw, createProject = true): DatabaseSync | null {
+  itemDbForWrite(row: BoardRowRaw, createProject = true): DatabaseSync | null {
     if (row.location === 'global') return this.globalDb
     if (!row.project_path) return null
     return this.router.projectDb(row.project_path, createProject)
@@ -416,383 +323,100 @@ export class WuguBoardService {
     return this.ensurePrimary(workspaceId)
   }
 
-  // ════════════════════════════════ 条目读写 ════════════════════════════════
+  // ════════════════════════════════ 条目兼容入口（v0.4 → v0.5 薄适配） ════════════════════════════════
 
-  private toItem(row: ItemRowRaw, board?: BoardRowRaw): ItemPayload {
-    return {
-      id: row.id,
-      boardId: row.board_id,
-      category: row.category,
-      status: row.status,
-      title: row.title,
-      body: row.body,
-      tags: parseJsonArray(row.tags),
-      pinnedAt: row.pinned_at,
-      createdWorkspace: row.created_workspace,
-      createdSession: row.created_session,
-      createdBy: row.created_by,
-      refs: parseJsonObject(row.refs),
-      archivedAt: row.archived_at,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-      version: row.version,
-      ...(board ? { boardName: board.name, boardKind: board.kind } : {}),
-    }
-  }
-
-  /** 某条目是否可由该工作区看到（所在板属于其可用板集合）。 */
-  private assertItemVisible(workspaceId: string, itemRow: ItemRowRaw, board: BoardRowRaw | undefined): void {
-    if (!board) throw new WuguError('not-found', `条目 ${itemRow.id} 不存在`)
-    const visible = this.listBoardsWithArchived(workspaceId).some((b) => b.id === board.id)
-    if (!visible) throw new WuguError('not-visible', `条目 ${itemRow.id} 不可见（不属于当前工作区的可用板）`)
-  }
-
-  private listBoardsWithArchived(workspaceId: string): Board[] {
+  protected listBoardsWithArchived(workspaceId: string): Board[] {
     return this.allBoardsOf(workspaceId, true)
   }
 
-  /** 按 id 查条目（先查全局，再查当前工作区 primary 项目库；找不到抛 not-found，不可见抛 not-visible）。 */
-  findItem(workspaceId: string, id: string, opts: { includeArchivedBoard?: boolean } = {}): { item: ItemPayload; board: BoardRowRaw; db: DatabaseSync } {
-    if (!/^KB-[0-9a-z]{6}$/i.test(id)) throw new WuguError('not-found', `条目 ${id} 不存在`)
-    const gRow = this.globalDb.prepare(`SELECT * FROM items WHERE id = ?`).get(id) as unknown as ItemRowRaw | undefined
-    if (gRow) {
-      const board = this.readBoard(gRow.board_id)
-      this.assertItemVisible(workspaceId, gRow, board)
-      return { item: this.toItem(gRow, board), board: board!, db: this.globalDb }
-    }
-    // 项目库：当前工作区所有项目库板（含合并前归档的旧板）对应的库
-    const projectBoards = this.globalDb
-      .prepare(`SELECT * FROM boards WHERE location = 'project' AND (workspace_id = ? OR id IN (SELECT board_id FROM workspace_boards WHERE workspace_id = ?))`)
-      .all(workspaceId, workspaceId) as unknown as BoardRowRaw[]
-    for (const b of projectBoards) {
-      const pdb = this.itemDbFor(b)
-      if (pdb === null) continue
-      const pRow = pdb.prepare(`SELECT * FROM items WHERE id = ?`).get(id) as unknown as ItemRowRaw | undefined
-      if (pRow) {
-        const board = this.readBoard(pRow.board_id) ?? b
-        if (!this.listBoardsWithArchived(workspaceId).some((x) => x.id === board.id)) {
-          throw new WuguError('not-visible', `条目 ${id} 不可见（不属于当前工作区的可用板）`)
-        }
-        return { item: this.toItem(pRow, board), board, db: pdb }
-      }
-    }
-    // 兜底：当前工作区 primary 的库（primary 板已归档的非常规状态）
-    const primary = this.primaryOf(workspaceId)
-    const db = this.itemDbFor(primary)
-    if (db !== null) {
-      const pRow = db.prepare(`SELECT * FROM items WHERE id = ?`).get(id) as unknown as ItemRowRaw | undefined
-      if (pRow) return { item: this.toItem(pRow, primary), board: primary, db }
-    }
-    throw new WuguError('not-found', `条目 ${id} 不存在，或不属于当前工作区的可用板`)
+  /** 校验节点可见（板属于该工作区可用板；板归档与否由调用方判定）。 */
+  assertItemVisible(workspaceId: string, _itemRow: ItemRowRaw, board: BoardRowRaw | undefined): void {
+    if (!board) throw new WuguError('not-found', '条目不存在')
+    const visible = this.listBoardsWithArchived(workspaceId).some((b) => b.id === board.id)
+    if (!visible) throw new WuguError('not-visible', `节点不可见（不属于当前工作区的可用板）`)
   }
 
-  private assertNotMigrating(boardId: string): void {
-    const row = this.globalDb
-      .prepare(`SELECT id FROM migrations WHERE state IN ('pending','items_copied') LIMIT 1`)
-      .get()
-    if (row !== undefined) {
-      // 迁移期间拒绝所有看板写入（简单、安全；迁移是短操作）
-      throw new WuguError('busy', '看板正在迁移/重平衡，请稍后重试')
-    }
+  /** 兼容 v0.4 的按 id 查条目（返回带 boardName/boardKind 的树节点视图）。 */
+  findItem(workspaceId: string, id: string, opts: { includeArchivedBoard?: boolean } = {}): { item: Item; board: BoardRowRaw; db: DatabaseSync } {
+    const { row, db, board } = this.locateNode(workspaceId, id)
+    void opts
+    return { item: this.itemViewOf(workspaceId, row, db, board), board, db }
   }
 
+  /** 兼容旧 addItem：category work→task、issue/decision→info；新增节点一律走 addNode（子条目用 parentId）。 */
   addItem(workspaceId: string, input: {
     boardRef?: string | null
-    category: Category
+    category?: 'work' | 'issue' | 'decision' | 'info' | 'task'
+    kind?: 'info' | 'task'
+    parentId?: string | null
     title: string
     body?: string
-    status?: string
+    status?: string | null
     tags?: string[]
     pinned?: boolean
     refs?: Record<string, unknown>
-  }, actor: { createdBy: string; sessionId?: string | null }): ItemPayload {
-    if (!CATEGORY_STATUSES[input.category]) throw new WuguError('bad-request', `未知类别：${String(input.category)}（应为 work/issue/decision）`)
-    const title = normalizeTitle(input.title)
-    const body = normalizeBody(input.body ?? '')
-    const tags = normalizeTags(input.tags ?? [])
-    const status = input.status ?? CATEGORY_STATUSES[input.category]![0]!
-    if (!CATEGORY_STATUSES[input.category]!.includes(status)) {
-      throw new WuguError('bad-request', `状态 ${status} 不适用于类别 ${input.category}（可选：${CATEGORY_STATUSES[input.category].join('/')}）`)
-    }
-    const board = this.resolveTargetBoard(workspaceId, input.boardRef)
-    this.assertNotMigrating(board.id)
-    const db = this.itemDbForWrite(board, true)
-    if (db === null) throw new WuguError('not-found', '目标看板的数据存储不可用（项目库目录缺失）')
-
-    // 跨库唯一 id
-    const id = this.allocateItemId(db)
-    const now = Date.now()
-    const pinned = input.pinned === true
-    const row: ItemRowRaw = {
-      id,
-      board_id: board.id,
-      category: input.category,
-      status,
-      title,
-      body,
-      tags: JSON.stringify(tags),
-      pinned_at: pinned ? now : null,
-      created_workspace: workspaceId,
-      created_session: actor.sessionId ?? null,
-      created_by: actor.createdBy,
-      refs: JSON.stringify(input.refs ?? {}),
-      archived_at: null,
-      created_at: now,
-      updated_at: now,
-      version: 1,
-    }
-    tx(db, () => {
-      db.prepare(
-        `INSERT INTO items (id, board_id, category, status, title, body, tags, pinned_at, created_workspace, created_session, created_by, refs, archived_at, created_at, updated_at, version)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-      ).run(
-        row.id, row.board_id, row.category, row.status, row.title, row.body, row.tags, row.pinned_at,
-        row.created_workspace, row.created_session, row.created_by, row.refs, row.archived_at, row.created_at, row.updated_at, row.version,
-      )
-      insertOutbox(db, {
-        eventKey: newEventKey(),
-        kind: 'item_created',
-        itemId: id,
-        boardId: board.id,
-        actor: actor.createdBy,
-        workspace: workspaceId,
-        session: actor.sessionId ?? null,
-        data: { category: input.category, status, pinned, title },
-        at: now,
-      })
-      if (pinned) {
-        insertOutbox(db, {
-          eventKey: newEventKey(),
-          kind: 'item_pinned',
-          itemId: id,
-          boardId: board.id,
-          actor: actor.createdBy,
-          workspace: workspaceId,
-          session: actor.sessionId ?? null,
-          data: { title, category: input.category, status },
-          at: now,
-        })
-      }
-    })
-    const seq = this.afterWrite(board.id, pinned ? 'item_pinned' : 'item_created')
-    const item = this.toItem(row, board)
-    return { ...item }
+  }, actor?: { createdBy?: string; actor?: string; sessionId?: string | null }): Item {
+    const kind = input.kind ?? (input.category === 'work' || input.category === 'task' ? 'task' : 'info')
+    const category = input.category === 'issue' || input.category === 'decision' ? input.category : undefined
+    const ac = actor ? { actor: actor.actor ?? actor.createdBy ?? 'user', sessionId: actor.sessionId ?? null } : undefined
+    return this.addNode(workspaceId, {
+      boardRef: input.boardRef, parentId: input.parentId ?? null, kind, title: input.title, body: input.body,
+      status: input.status ?? undefined, tags: input.tags, pinned: input.pinned, refs: input.refs,
+    }, ac)
   }
 
-  private allocateItemId(targetDb: DatabaseSync): string {
-    for (let i = 0; i < 50; i++) {
-      const candidate = newItemId()
-      const g = this.globalDb.prepare(`SELECT 1 AS x FROM items WHERE id = ?`).get(candidate)
-      if (g) continue
-      let exists = false
-      try {
-        exists = targetDb !== this.globalDb && targetDb.prepare(`SELECT 1 AS x FROM items WHERE id = ?`).get(candidate) !== undefined
-      } catch { /* ignore */ }
-      if (!exists) {
-        // 全局库没有；再检查已打开的项目库，保证跨库唯一
-        const p = this.router.projectFiles().some((file) => {
-          try { return this.router.projectDb(file, false)?.prepare(`SELECT 1 AS x FROM items WHERE id = ?`).get(candidate) !== undefined } catch { return false }
-        })
-        if (p) continue
-        return candidate
-      }
-    }
-    throw new WuguError('internal', '无法分配唯一条目 id')
+  /** 兼容旧 getItem。 */
+  getItem(workspaceId: string, id: string, opts: { includeArchived?: boolean } = {}): Item {
+    return this.getNode(workspaceId, id, opts)
   }
 
-  /** 写后：relay 到全局 events，并通知 Host 订阅者。返回最新 events seq。 */
-  private afterWrite(boardId: string | null, kind: string): number {
-    try {
-      relayAll(this.router)
-    } catch { /* relay 失败留到下次轮询 */ }
-    const seqRow = this.globalDb.prepare(`SELECT COALESCE(MAX(seq), 0) AS seq FROM events`).get() as { seq: number }
-    try {
-      this.host.onChanged?.({ boardId, seq: seqRow.seq, kind })
-    } catch { /* ignore */ }
-    return seqRow.seq
-  }
-
-  getItem(workspaceId: string, id: string, opts: { includeArchived?: boolean } = {}): ItemPayload {
-    const { item, board } = this.findItem(workspaceId, id)
-    if (item.archivedAt !== null && !opts.includeArchived) {
-      throw new WuguError('archived', `条目 ${id} 已归档（可用 includeArchived 或先恢复）`)
-    }
-    return { ...item, boardName: board.name, boardKind: board.kind }
-  }
-
-  listItems(workspaceId: string, filter: {
-    boardRef?: string | null
-    pinned?: boolean
-    category?: Category
-    status?: string
-    tag?: string
-    query?: string
-    includeArchived?: boolean
-    includeTerminal?: boolean
-    limit?: number
-  } = {}): { items: ItemPayload[]; total: number; truncated: boolean } {
-    const board = this.resolveTargetBoard(workspaceId, filter.boardRef)
-    const db = this.itemDbFor(board)
-    if (db === null) return { items: [], total: 0, truncated: false }
-    const limit = Math.min(Math.max(1, filter.limit ?? 100), 500)
-    const includeArchived = filter.includeArchived === true
-    const includeTerminal = filter.includeTerminal !== undefined ? filter.includeTerminal : (filter.status !== undefined || filter.query !== undefined || filter.pinned === true)
-    let rows = db.prepare(`SELECT * FROM items WHERE board_id = ? ORDER BY COALESCE(pinned_at, 0) DESC, updated_at DESC`).all(board.id) as unknown as ItemRowRaw[]
-    const q = filter.query?.trim().toLowerCase() ?? ''
-    rows = rows.filter((r) => {
-      if (!includeArchived && r.archived_at !== null) return false
-      if (!includeTerminal && isTerminal(r.category, r.status) && filter.status === undefined) return false
-      if (filter.category !== undefined && r.category !== filter.category) return false
-      if (filter.status !== undefined && r.status !== filter.status) return false
-      if (filter.pinned === true && r.pinned_at === null) return false
-      if (filter.pinned === false && r.pinned_at !== null) return false
-      const tags = parseJsonArray(r.tags)
-      if (filter.tag !== undefined && !tags.some((t) => t.toLowerCase() === filter.tag!.toLowerCase())) return false
-      if (q !== '') {
-        const hay = `${r.title}\n${r.body}\n${tags.join(' ')}`.toLowerCase()
-        if (!hay.includes(q)) return false
-      }
-      return true
-    })
-    let total = rows.length
-    let limited = rows.slice(0, limit)
-    let truncated = total > limited.length
-    if (limited.length < limit && filter.status === undefined) {
-      // 终态与活跃合并排序：简化——活跃优先即可，不再补终态
-    }
-    // 全量返回用于 UI 展示：limit 传很大
-    if (filter.limit === undefined) {
-      limited = rows
-      truncated = false
-      total = rows.length
-    }
-    return { items: limited.map((r) => this.toItem(r, board)), total, truncated }
-  }
-
-  /** UI 用：某板全部条目的完整视图（含归档，带筛选结果） */
-  listBoardItemsView(workspaceId: string, boardRef: string | null, opts: { includeArchived?: boolean } = {}): {
-    items: ItemPayload[]
-    board: Board
-  } {
-    const board = this.resolveTargetBoard(workspaceId, boardRef)
-    const db = this.itemDbFor(board)
-    const rows = db === null
-      ? []
-      : (db.prepare(`SELECT * FROM items WHERE board_id = ? ORDER BY COALESCE(pinned_at, 0) DESC, updated_at DESC`).all(board.id) as unknown as ItemRowRaw[])
-    const includeArchived = opts.includeArchived === true
-    return {
-      board: this.boardToView(board),
-      items: rows
-        .filter((r) => includeArchived || r.archived_at === null)
-        .map((r) => this.toItem(r, board)),
-    }
-  }
-
+  /** 兼容旧 updateItem（v0.4 入参）：status→setStatus 语义、category→kind、version 仍旧校验。 */
   updateItem(workspaceId: string, input: {
     id: string
     title?: string
     body?: string
     tags?: string[]
     status?: string
-    category?: Category
+    category?: 'work' | 'issue' | 'decision' | 'info' | 'task'
+    kind?: 'info' | 'task'
     pinned?: boolean
     refs?: Record<string, unknown>
     version?: number
-  }, actor: { actor: string; sessionId?: string | null }): ItemPayload {
-    const { item, board, db } = this.findItem(workspaceId, input.id)
-    if (item.archivedAt !== null) throw new WuguError('archived', `条目 ${input.id} 已归档，请先恢复`)
-    this.assertNotMigrating(board.id)
-    if (input.version !== undefined && input.version !== item.version) {
-      throw new WuguError('conflict', `条目 ${input.id} 已被其他会话/界面更新（当前 version=${item.version}，你提交的是 ${input.version}），请刷新后重试`, { latest: item })
-    }
-    const category = input.category ?? item.category
-    if (!CATEGORY_STATUSES[category]) throw new WuguError('bad-request', `未知类别：${String(category)}`)
-    const status = input.status ?? (category !== item.category ? CATEGORY_STATUSES[category]![0]! : item.status)
-    if (!CATEGORY_STATUSES[category]!.includes(status)) {
-      throw new WuguError('bad-request', `状态 ${status} 不适用于类别 ${category}（可选：${CATEGORY_STATUSES[category].join('/')}）`)
-    }
-    const now = Date.now()
-    const title = input.title !== undefined ? normalizeTitle(input.title) : item.title
-    const body = input.body !== undefined ? normalizeBody(input.body) : item.body
-    const tags = input.tags !== undefined ? normalizeTags(input.tags) : item.tags
-    const refs = input.refs !== undefined ? input.refs : item.refs
-    const wasPinned = item.pinnedAt !== null
-    const pinnedNow = input.pinned !== undefined ? input.pinned : wasPinned
-    const pinnedAt = pinnedNow ? (wasPinned ? item.pinnedAt : now) : null
-    const changedFields: string[] = []
-    if (title !== item.title) changedFields.push('title')
-    if (body !== item.body) changedFields.push('body')
-    if (JSON.stringify(tags) !== JSON.stringify(item.tags)) changedFields.push('tags')
-    if (status !== item.status) changedFields.push('status')
-    if (category !== item.category) changedFields.push('category')
-    if (pinnedAt !== item.pinnedAt) changedFields.push('pinnedAt')
-    if (JSON.stringify(refs) !== JSON.stringify(item.refs)) changedFields.push('refs')
-    const kind = pinnedAt !== item.pinnedAt ? (pinnedNow ? 'item_pinned' : 'item_unpinned')
-      : status !== item.status ? 'item_status'
-      : 'item_updated'
-    const nextVersion = item.version + 1
-    tx(db, () => {
-      db.prepare(
-        `UPDATE items SET title=?, body=?, tags=?, status=?, category=?, pinned_at=?, refs=?, updated_at=?, version=? WHERE id=? AND version=?`,
-      ).run(title, body, JSON.stringify(tags), status, category, pinnedAt, JSON.stringify(refs), now, nextVersion, item.id, item.version)
-      const data: Record<string, unknown> = { fields: changedFields, title, pinned: pinnedNow, category, status }
-      insertOutbox(db, {
-        eventKey: newEventKey(),
-        kind,
-        itemId: item.id,
-        boardId: board.id,
-        actor: actor.actor,
-        workspace: workspaceId,
-        session: actor.sessionId ?? null,
-        data,
-        at: now,
-      })
-      // 置顶条目内容变更：额外的置顶变更提示信号（4.4）
-      if (pinnedNow && kind === 'item_updated' && changedFields.length > 0) {
-        insertOutbox(db, {
-          eventKey: newEventKey(),
-          kind: 'item_updated',
-          itemId: item.id,
-          boardId: board.id,
-          actor: actor.actor,
-          workspace: workspaceId,
-          session: actor.sessionId ?? null,
-          data: { title, pinned: true, fields: changedFields },
-          at: now,
-        })
-      }
-    })
-    this.afterWrite(board.id, kind)
-    return this.getItem(workspaceId, item.id, { includeArchived: true })
+    append?: string
+    base?: Record<string, number>
+  }, actor?: { actor?: string; sessionId?: string | null }): Item {
+    const kind = input.kind ?? (input.category === 'work' || input.category === 'task' ? 'task' : input.category === 'issue' || input.category === 'decision' || input.category === 'info' ? 'info' : undefined)
+    return this.updateNode(workspaceId, {
+      id: input.id, title: input.title, body: input.body, tags: input.tags, kind,
+      status: input.status, pinned: input.pinned, refs: input.refs, version: input.version, append: input.append,
+      base: input.base as never,
+    }, actor ? { actor: actor.actor ?? 'user', sessionId: actor.sessionId ?? null } : undefined)
   }
 
-  archiveItem(workspaceId: string, id: string, restore: boolean, actor: { actor: string; sessionId?: string | null }, version?: number): ItemPayload {
-    const { item, board, db } = this.findItem(workspaceId, id)
-    this.assertNotMigrating(board.id)
-    if (version !== undefined && version !== item.version) {
-      throw new WuguError('conflict', `条目 ${id} 已被其他会话/界面更新（当前 version=${item.version}）`, { latest: item })
+  /** 兼容旧 archiveItem。 */
+  archiveItem(workspaceId: string, id: string, restore: boolean, actor?: { actor?: string; sessionId?: string | null }, version?: number): Item {
+    return this.archiveNode(workspaceId, id, restore, { version }, actor ? { actor: actor.actor ?? 'user', sessionId: actor.sessionId ?? null } : undefined)
+  }
+
+  /** UI 用：某板全部节点视图（含归档；树面板一次性拿全量）。 */
+  listBoardItemsView(workspaceId: string, boardRef: string | null, opts: { includeArchived?: boolean; includeTerminal?: boolean } = {}): {
+    items: Item[]
+    board: Board
+  } {
+    const board = this.resolveTargetBoard(workspaceId, boardRef)
+    const db = this.itemDbFor(board)
+    const rows = db === null ? [] : this.allNodesOfBoard(db, board.id)
+    const byId = new Map<string, ItemRowRaw>()
+    for (const r of rows) byId.set(r.id, r)
+    const includeArchived = opts.includeArchived === true
+    const includeTerminal = opts.includeTerminal === true
+    return {
+      board: this.boardToView(board),
+      items: rows
+        .filter((r) => includeArchived ? true : (r.archived_at === null && this.isRowVisible(r, byId)))
+        .filter((r) => includeTerminal || !(r.kind === 'task' && r.status === 'done'))
+        .map((r) => this.rowToItem(r, byId, board)),
     }
-    const now = Date.now()
-    const nextVersion = item.version + 1
-    const archivedAt = restore ? null : (item.archivedAt ?? now)
-    if (!restore && item.archivedAt !== null) return this.getItem(workspaceId, id, { includeArchived: true })
-    if (restore && item.archivedAt === null) return this.getItem(workspaceId, id, { includeArchived: true })
-    tx(db, () => {
-      db.prepare(`UPDATE items SET archived_at=?, updated_at=?, version=? WHERE id=? AND version=?`).run(archivedAt, now, nextVersion, item.id, item.version)
-      insertOutbox(db, {
-        eventKey: newEventKey(),
-        kind: restore ? 'item_restored' : 'item_archived',
-        itemId: item.id,
-        boardId: board.id,
-        actor: actor.actor,
-        workspace: workspaceId,
-        session: actor.sessionId ?? null,
-        data: { title: item.title },
-        at: now,
-      })
-    })
-    this.afterWrite(board.id, restore ? 'item_restored' : 'item_archived')
-    return this.getItem(workspaceId, id, { includeArchived: true })
   }
 
   // ════════════════════════════════ 共享板管理（仅 UI） ════════════════════════════════
@@ -997,11 +621,12 @@ export class WuguBoardService {
       const rows = src.db.prepare(`SELECT * FROM items WHERE board_id = ?`).all(src.board.id) as unknown as ItemRowRaw[]
       tx(this.globalDb, () => {
         const ins = this.globalDb.prepare(
-          `INSERT OR IGNORE INTO items (id, board_id, category, status, title, body, tags, pinned_at, created_workspace, created_session, created_by, refs, archived_at, created_at, updated_at, version)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          `INSERT OR IGNORE INTO items (id, board_id, parent_id, root_id, kind, title, body, tags, status, pinned_at, sort_order, created_workspace, created_session, created_by, updated_workspace, updated_session, refs, archived_at, archived_by, created_at, updated_at, version, fv_content, fv_meta, fv_status, fv_pinned, fv_place, fv_visibility)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         )
         for (const r of rows) {
-          ins.run(r.id, targetId, r.category, r.status, r.title, r.body, r.tags, r.pinned_at, r.created_workspace, r.created_session, r.created_by, r.refs, r.archived_at, r.created_at, r.updated_at, r.version)
+          const v = [r.id, r.board_id, r.parent_id, r.root_id, r.kind, r.title, r.body, r.tags, r.status, r.pinned_at, r.sort_order, r.created_workspace, r.created_session, r.created_by, r.updated_workspace, r.updated_session, r.refs, r.archived_at, r.archived_by, r.created_at, r.updated_at, r.version, r.fv_content, r.fv_meta, r.fv_status, r.fv_pinned, r.fv_place, r.fv_visibility]; v[1] = targetId
+          ins.run(...v)
         }
       })
       this.globalDb.prepare(`UPDATE migrations SET state = 'items_copied', updated_at = ? WHERE id = ?`).run(Date.now(), migrationId)
@@ -1083,11 +708,12 @@ export class WuguBoardService {
       const rows = moveIds.map((id) => this.globalDb.prepare(`SELECT * FROM items WHERE id = ? AND board_id = ?`).get(id, primary.id) as unknown as ItemRowRaw)
       tx(projDb, () => {
         const ins = projDb.prepare(
-          `INSERT OR IGNORE INTO items (id, board_id, category, status, title, body, tags, pinned_at, created_workspace, created_session, created_by, refs, archived_at, created_at, updated_at, version)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          `INSERT OR IGNORE INTO items (id, board_id, parent_id, root_id, kind, title, body, tags, status, pinned_at, sort_order, created_workspace, created_session, created_by, updated_workspace, updated_session, refs, archived_at, archived_by, created_at, updated_at, version, fv_content, fv_meta, fv_status, fv_pinned, fv_place, fv_visibility)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         )
         for (const r of rows) {
-          ins.run(r.id, newBoardPk, r.category, r.status, r.title, r.body, r.tags, r.pinned_at, r.created_workspace, r.created_session, r.created_by, r.refs, r.archived_at, r.created_at, r.updated_at, r.version)
+          const v = [r.id, r.board_id, r.parent_id, r.root_id, r.kind, r.title, r.body, r.tags, r.status, r.pinned_at, r.sort_order, r.created_workspace, r.created_session, r.created_by, r.updated_workspace, r.updated_session, r.refs, r.archived_at, r.archived_by, r.created_at, r.updated_at, r.version, r.fv_content, r.fv_meta, r.fv_status, r.fv_pinned, r.fv_place, r.fv_visibility]; v[1] = newBoardPk
+          ins.run(...v)
         }
       })
       // 校验
@@ -1152,11 +778,12 @@ export class WuguBoardService {
     const rows = ids.map((id) => this.globalDb.prepare(`SELECT * FROM items WHERE id = ? AND board_id = ?`).get(id, board.id) as unknown as ItemRowRaw)
     tx(projDb, () => {
       const ins = projDb.prepare(
-        `INSERT OR IGNORE INTO items (id, board_id, category, status, title, body, tags, pinned_at, created_workspace, created_session, created_by, refs, archived_at, created_at, updated_at, version)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        `INSERT OR IGNORE INTO items (id, board_id, parent_id, root_id, kind, title, body, tags, status, pinned_at, sort_order, created_workspace, created_session, created_by, updated_workspace, updated_session, refs, archived_at, archived_by, created_at, updated_at, version, fv_content, fv_meta, fv_status, fv_pinned, fv_place, fv_visibility)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
       for (const r of rows) {
-        ins.run(r.id, newBoardPk, r.category, r.status, r.title, r.body, r.tags, r.pinned_at, r.created_workspace, r.created_session, r.created_by, r.refs, r.archived_at, r.created_at, r.updated_at, r.version)
+        const v = [r.id, r.board_id, r.parent_id, r.root_id, r.kind, r.title, r.body, r.tags, r.status, r.pinned_at, r.sort_order, r.created_workspace, r.created_session, r.created_by, r.updated_workspace, r.updated_session, r.refs, r.archived_at, r.archived_by, r.created_at, r.updated_at, r.version, r.fv_content, r.fv_meta, r.fv_status, r.fv_pinned, r.fv_place, r.fv_visibility]; v[1] = newBoardPk
+        ins.run(...v)
       }
     })
     for (const id of ids) {
@@ -1249,6 +876,10 @@ export class WuguBoardService {
     return rows.map((r) => ({ id: r.id, kind: r.kind, state: r.state, error: r.error, createdAt: r.created_at, updatedAt: r.updated_at }))
   }
 
+  protected assertNotMigrating(_boardId?: string): void {
+    this.assertNoActiveMigration()
+  }
+
   private assertNoActiveMigration(): void {
     const row = this.globalDb.prepare(`SELECT id FROM migrations WHERE state IN ('pending','items_copied') LIMIT 1`).get()
     if (row !== undefined) throw new WuguError('busy', '有未完成的迁移，请稍后重试或重启插件恢复')
@@ -1284,25 +915,66 @@ export class WuguBoardService {
     return { events, lastSeq: rows.length > 0 ? rows[rows.length - 1]!.seq : sinceSeq }
   }
 
-  // ════════════════════════════════ 懒注入 / 引用 / 置顶提示 ════════════════════════════════
+  // ════════════════════════════════ 懒注入 / 引用 / 置顶提示（树模型） ════════════════════════════════
 
-  /** 懒注入候选：该工作区可用板里的活跃（或含终态）未归档条目；返回全部用于打分。 */
-  activeItemsFor(workspaceId: string): ItemPayload[] {
+  /**
+   * 某工作区可用板内的「可见节点」（自身及祖先均未归档）——供懒注入/引用/搜索。
+   * 注意：activeItemsFor 返回的只是候选池；根主题与子条目分两类由打分函数决定。
+   */
+  activeItemsFor(workspaceId: string): Item[] {
     const boards = this.listAvailableBoards(workspaceId)
-    const out: ItemPayload[] = []
+    const out: Item[] = []
     for (const b of boards) {
-      const db = this.itemDbFor(this.readBoard(b.id)!)
+      const row = this.readBoard(b.id)
+      if (!row) continue
+      const db = this.itemDbFor(row)
       if (db === null) continue
-      const rows = db.prepare(`SELECT * FROM items WHERE board_id = ?`).all(b.id) as unknown as ItemRowRaw[]
-      for (const r of rows) {
-        if (r.archived_at !== null) continue
-        const item = this.toItem(r, this.readBoard(b.id))
-        item.boardName = b.name
-        item.boardKind = b.kind
-        out.push(item)
+      const nodes = this.allNodesOfBoard(db, row.id)
+      const byId = new Map<string, ItemRowRaw>()
+      for (const r of nodes) byId.set(r.id, r)
+      for (const r of nodes) {
+        if (!this.isRowVisible(r, byId)) continue
+        out.push(this.rowToItem(r, byId, row))
       }
     }
     return out
+  }
+
+  /** 引用解析：节点引用 → 可见节点详情（含路径、fieldVersions、正文）。已删除/归档/不可见给原因。 */
+  resolveQuoteItem(workspaceId: string, id: string): { item: Item | null; reason?: string } {
+    try {
+      const { row, db, board } = this.locateNode(workspaceId, id)
+      const nodes = this.allNodesOfBoard(db, row.board_id)
+      const byId = new Map<string, ItemRowRaw>()
+      for (const r of nodes) byId.set(r.id, r)
+      byId.set(row.id, row)
+      if (row.archived_at !== null) return { item: null, reason: 'archived' }
+      if (!this.isRowVisible(row, byId)) return { item: null, reason: 'archived' }
+      return { item: this.rowToItem(row, byId, board) }
+    } catch (e) {
+      if (e instanceof WuguError) return { item: null, reason: e.code === 'not-visible' ? 'not-visible' : e.code === 'archived' ? 'archived' : 'deleted' }
+      throw e
+    }
+  }
+
+  /** 整板引用：该板置顶摘要（按置顶先后；只列可见且未归档的置顶节点；≤limit 条）。 */
+  resolveQuoteBoard(workspaceId: string, boardId: string, limit = 3): { board: Board | null; pinned: Item[]; reason?: string } {
+    try {
+      const board = this.resolveTargetBoard(workspaceId, boardId)
+      const db = this.itemDbFor(board)
+      const all = db === null ? [] : this.allNodesOfBoard(db, board.id)
+      const byId = new Map<string, ItemRowRaw>()
+      for (const r of all) byId.set(r.id, r)
+      const pinnedRows = all
+        .filter((r) => r.pinned_at !== null && this.isRowVisible(r, byId))
+        .sort((a, b) => (b.pinned_at ?? 0) - (a.pinned_at ?? 0) || (b.sort_order - a.sort_order) || (a.created_at - b.created_at))
+        .slice(0, limit)
+      const pinned = pinnedRows.map((r) => this.rowToItem(r, byId, board))
+      return { board: this.boardToView(board), pinned }
+    } catch (e) {
+      if (e instanceof WuguError) return { board: null, pinned: [], reason: e.code }
+      throw e
+    }
   }
 
   deliveredOf(sessionId: string): Set<string> {
@@ -1342,127 +1014,117 @@ export class WuguBoardService {
   }
 
   /**
-   * 置顶变更提示（4.4）：返回自会话游标以来、当前工作区可用板内未归档条目的
-   * item_pinned（新置顶）与 pinned 的 item_updated（置顶条目内容变更）。
+   * 置顶提示（v0.5 树模型）：
+   *  - 新置顶：item_pinned 且当前节点仍置顶、自身与祖先都未归档、属于该工作区可用板；
+   *  - 置顶变化：item_updated 且 data.pinned === true 且当前仍置顶可见；
+   *  - 置顶子树变化：pinned_descendant_changed（置顶节点或其可见后代的内容/状态变更；最上层置顶节点在可见祖先链上）；
+   * 返回的条目只描述「最上层置顶节点」（子节点的置顶 → 父条目下最前、其变更归入该最上层置顶节点），不含正文。
    */
   pinnedChangesFor(workspaceId: string, sessionId: string): { pinned: EventRow[]; updated: EventRow[]; lastSeq: number } {
     const last = this.ensureNoticeCursor(sessionId)
     const max = this.maxEventSeq()
     if (max <= last) return { pinned: [], updated: [], lastSeq: last }
     const rows = this.globalDb
-      .prepare(`SELECT * FROM events WHERE seq > ? AND seq <= ? AND kind IN ('item_pinned','item_updated') ORDER BY seq`)
+      .prepare(`SELECT * FROM events WHERE seq > ? AND seq <= ? AND kind IN ('item_pinned','item_updated','pinned_descendant_changed') ORDER BY seq`)
       .all(last, max) as unknown as Array<{
         seq: number; event_key: string; kind: string; item_id: string | null; board_id: string | null; actor: string; workspace: string | null; session: string | null; data: string; at: number
       }>
     const visible = new Set(this.listBoardsWithArchived(workspaceId).map((b) => b.id))
     const pinned: EventRow[] = []
     const updated: EventRow[] = []
+    const makeRow = (r: (typeof rows)[number], data: Record<string, unknown>): EventRow => ({
+      seq: r.seq, eventKey: r.event_key, kind: r.kind, itemId: r.item_id, boardId: r.board_id, actor: r.actor, workspace: r.workspace, session: r.session, data, at: r.at,
+    })
     for (const r of rows) {
       if (!r.board_id || !visible.has(r.board_id)) continue
       const data = parseJsonObject(r.data)
       if (r.kind === 'item_pinned') {
-        // 只对“当前仍然置顶且未归档”的条目提示
-        const item = this.findItemQuiet(r.item_id)
-        if (!item || item.archivedAt !== null || item.pinnedAt === null) continue
-        pinned.push({ seq: r.seq, eventKey: r.event_key, kind: r.kind, itemId: r.item_id, boardId: r.board_id, actor: r.actor, workspace: r.workspace, session: r.session, data, at: r.at })
+        const node = this.findItemQuiet(r.item_id)
+        if (!node || node.pinnedAt === null) continue
+        if (node.archivedAt !== null || !this.isNodeVisibleQuiet(node)) continue
+        // 最上层置顶节点（若其父或祖先是置顶节点，则归入祖先）
+        const top = this.topPinnedAncestorQuiet(node)
+        pinned.push(makeRow({ ...r, item_id: top.id, data: JSON.stringify({ ...data, title: top.title, topPinnedId: top.id }) }, { ...data, title: top.title, topPinnedId: top.id }))
       } else if (r.kind === 'item_updated' && data.pinned === true) {
-        const item = this.findItemQuiet(r.item_id)
-        if (!item || item.archivedAt !== null || item.pinnedAt === null) continue
-        updated.push({ seq: r.seq, eventKey: r.event_key, kind: r.kind, itemId: r.item_id, boardId: r.board_id, actor: r.actor, workspace: r.workspace, session: r.session, data, at: r.at })
+        const node = this.findItemQuiet(r.item_id)
+        if (!node || node.pinnedAt === null) continue
+        if (node.archivedAt !== null || !this.isNodeVisibleQuiet(node)) continue
+        updated.push(makeRow(r, data))
+      } else if (r.kind === 'pinned_descendant_changed') {
+        const pinnedId = typeof data.pinnedId === 'string' ? data.pinnedId : r.item_id
+        const node = this.findItemQuiet(pinnedId)
+        // 置顶节点当前仍然置顶且可见（自身及祖先未归档）才提示；被取消置顶/归档/删除则丢弃
+        if (!node || node.pinnedAt === null || node.archivedAt !== null || !this.isNodeVisibleQuiet(node)) continue
+        updated.push(makeRow({ ...r, item_id: pinnedId }, { ...data, title: node.title, pinned: true }))
       }
     }
     return { pinned, updated, lastSeq: max }
   }
 
-  findItemQuiet(id: string | null): ItemPayload | null {
-    if (!id) return null
-    const g = this.globalDb.prepare(`SELECT * FROM items WHERE id = ?`).get(id) as unknown as ItemRowRaw | undefined
-    if (g) return this.toItem(g, this.readBoard(g.board_id))
+  /** 某个节点自身是否可见（祖先未归档）。全库查找（无工作区限制）。 */
+  isNodeVisibleQuiet(node: Item): boolean {
+    return this.isNodeVisibleByIdQuiet(node.id)
+  }
+
+  private isNodeVisibleByIdQuiet(id: string): boolean {
+    for (const db of this.allItemDbs()) {
+      const row = db.prepare(`SELECT 1 AS x FROM items WHERE id = ?`).get(id)
+      if (!row) continue
+      const r = db.prepare(`SELECT * FROM items WHERE id = ?`).get(id) as unknown as ItemRowRaw | undefined
+      if (!r) continue
+      const byId = new Map<string, ItemRowRaw>()
+      for (const n of this.allNodesOfBoard(db, r.board_id)) byId.set(n.id, n)
+      byId.set(r.id, r)
+      return this.isRowVisible(r, byId)
+    }
+    return false
+  }
+
+  /** 返回值是「最上层置顶祖先」（若自身或其祖先中有置顶且可见者），否则返回自身。 */
+  private topPinnedAncestorQuiet(node: Item): Item {
+    // 查找节点所在库与同板节点
+    for (const db of this.allItemDbs()) {
+      const r = db.prepare(`SELECT * FROM items WHERE id = ?`).get(node.id) as unknown as ItemRowRaw | undefined
+      if (!r) continue
+      const byId = new Map<string, ItemRowRaw>()
+      for (const n of this.allNodesOfBoard(db, r.board_id)) byId.set(n.id, n)
+      byId.set(r.id, r)
+      const chain: ItemRowRaw[] = []
+      let cur: ItemRowRaw | undefined = r
+      let guard = 0
+      while (cur && guard++ < 10_000) { chain.unshift(cur); cur = cur.parent_id ? byId.get(cur.parent_id) : undefined }
+      const top = chain.find((x) => x.pinned_at !== null)
+      if (top && top.id !== r.id) return this.rowToItem(top, byId)
+      return node
+    }
+    return node
+  }
+
+  private allItemDbs(): DatabaseSync[] {
+    const dbs: DatabaseSync[] = [this.globalDb]
     for (const file of this.router.projectFiles()) {
-      try {
-        const db = this.router.projectDb(file, false)
-        const r = db?.prepare(`SELECT * FROM items WHERE id = ?`).get(id) as unknown as ItemRowRaw | undefined
-        if (r) return this.toItem(r)
-      } catch { /* ignore */ }
+      try { const db = this.router.projectDb(file, false); if (db) dbs.push(db) } catch { /* ignore */ }
+    }
+    return dbs
+  }
+
+  findItemQuiet(id: string | null): Item | null {
+    if (!id) return null
+    for (const db of this.allItemDbs()) {
+      const r = db.prepare(`SELECT * FROM items WHERE id = ?`).get(id) as unknown as ItemRowRaw | undefined
+      if (r) {
+        const byId = new Map<string, ItemRowRaw>()
+        for (const n of this.allNodesOfBoard(db, r.board_id)) byId.set(n.id, n)
+        byId.set(r.id, r)
+        return this.rowToItem(r, byId)
+      }
     }
     return null
   }
-
-  /** 引用解析：返回条目详情（不可见/已归档/不存在分别返回 null + reason）。 */
-  resolveQuoteItem(workspaceId: string, id: string): { item: ItemPayload | null; reason?: string } {
-    try {
-      const { item, board } = this.findItem(workspaceId, id)
-      if (item.archivedAt !== null) return { item: null, reason: 'archived' }
-      return { item: { ...item, boardName: board.name, boardKind: board.kind } }
-    } catch (e) {
-      if (e instanceof WuguError) return { item: null, reason: e.code === 'not-visible' ? 'not-visible' : 'not-found' }
-      throw e
-    }
-  }
-
-  /** 整板引用：该板置顶摘要（≤3 条）。板必须对当前工作区可见且未归档。 */
-  resolveQuoteBoard(workspaceId: string, boardId: string, limit = 3): { board: Board | null; pinned: ItemPayload[]; reason?: string } {
-    try {
-      const board = this.resolveTargetBoard(workspaceId, boardId)
-      const db = this.itemDbFor(board)
-      const rows = db === null
-        ? []
-        : (db.prepare(`SELECT * FROM items WHERE board_id = ? AND archived_at IS NULL AND pinned_at IS NOT NULL ORDER BY pinned_at DESC LIMIT ?`).all(board.id, limit) as unknown as ItemRowRaw[])
-      return { board: this.boardToView(board), pinned: rows.map((r) => this.toItem(r, board)) }
-    } catch (e) {
-      if (e instanceof WuguError) return { board: null, pinned: [], reason: e.code }
-      throw e
-    }
-  }
 }
+
 
 // ── 工具函数 ──
-
-function normalizeTitle(value: unknown, label = '标题'): string {
-  if (typeof value !== 'string') throw new WuguError('bad-request', `${label}必须是字符串`)
-  const t = value.trim()
-  if (t.length === 0) throw new WuguError('bad-request', `${label}不能为空`)
-  if (t.length > MAX_TITLE) throw new WuguError('bad-request', `${label}过长（上限 ${MAX_TITLE} 字）`)
-  return t
-}
-
-function normalizeBody(value: unknown): string {
-  if (typeof value !== 'string') throw new WuguError('bad-request', '正文必须是字符串')
-  if (value.length > MAX_BODY) throw new WuguError('bad-request', `正文过长（上限 ${MAX_BODY} 字符）`)
-  return value
-}
-
-function normalizeTags(value: unknown): string[] {
-  if (!Array.isArray(value)) throw new WuguError('bad-request', 'tags 必须是字符串数组')
-  const out: string[] = []
-  for (const raw of value) {
-    if (typeof raw !== 'string') continue
-    const t = raw.trim()
-    if (t.length === 0) continue
-    if (t.length > MAX_TAG_LEN) throw new WuguError('bad-request', `单个标签过长（上限 ${MAX_TAG_LEN} 字）：${t.slice(0, 20)}…`)
-    if (!out.includes(t)) out.push(t)
-  }
-  if (out.length > MAX_TAGS) throw new WuguError('bad-request', `标签过多（上限 ${MAX_TAGS} 个）`)
-  return out
-}
-
-function parseJsonArray(text: string): string[] {
-  try {
-    const v = JSON.parse(text)
-    return Array.isArray(v) ? v.filter((x) => typeof x === 'string') : []
-  } catch {
-    return []
-  }
-}
-
-function parseJsonObject(text: string): Record<string, unknown> {
-  try {
-    const v = JSON.parse(text)
-    return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
-  } catch {
-    return {}
-  }
-}
 
 function normalizePath(p: string): string {
   let out = resolve(p)
