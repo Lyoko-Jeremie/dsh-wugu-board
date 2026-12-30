@@ -664,7 +664,7 @@ function MovePanel(props: {
       h('label', { style: { ...styles.fieldLabel, flex: 1 } }, `${T.indexLabel ?? '同级位置'} (0 = 最前)`,
         h('input', { style: { ...styles.input, marginTop: 2 }, value: indexText, placeholder: '留空 = 默认末尾', onChange: (e: any) => setIndexText(e.target.value) })),
     ),
-    h('div', { style: { ...styles.row, justifyContent: 'flex-end' } },
+    h('div', { style: { ...styles.row, justifyContent: 'flex-start' } },
       h('button', { type: 'button', style: styles.btn, onClick: props.onCancel }, T.cancel),
       h('button', { type: 'button', style: { ...styles.btn, ...styles.btnPrimary }, disabled: !target, onClick: () => {
         const idx = indexText.trim() === '' ? undefined : Number(indexText)
@@ -714,7 +714,7 @@ function ItemForm(props: {
   const item = editing.mode === 'edit' ? editing.item : null
   const parent = editing.mode === 'new-child' ? editing.parent : null
   const isNew = item === null
-  const [kind, setKind] = useState<ItemKind>(item ? kindOf(item) : 'task')
+  const [kind, setKind] = useState<ItemKind>(item ? kindOf(item) : 'info')
   const [status, setStatus] = useState<string>(item?.status ?? 'todo')
   const [title, setTitle] = useState(item?.title ?? '')
   const [body, setBody] = useState(item?.body ?? '')
@@ -781,7 +781,7 @@ function ItemForm(props: {
     h('label', { style: { ...styles.row, fontSize: 12.5, cursor: 'pointer' } },
       h('input', { type: 'checkbox', checked: pinned, onChange: (e: any) => setPinned(e.target.checked) }), T.pinnedLabel),
     err ? h('div', { style: styles.error }, err) : null,
-    h('div', { style: { ...styles.row, justifyContent: 'flex-end' } },
+    h('div', { style: { ...styles.row, justifyContent: 'flex-start' } },
       h('button', { type: 'button', style: styles.btn, onClick: props.onCancel }, T.cancel),
       h('button', { type: 'submit', style: { ...styles.btn, ...styles.btnPrimary }, disabled: busy }, busy ? '…' : T.save)),
   )
